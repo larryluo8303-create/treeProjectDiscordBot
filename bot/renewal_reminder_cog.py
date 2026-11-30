@@ -21,13 +21,16 @@ from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 
 from bot import credit
 from bot.renewal_reminders import (
     active_promo,
     build_message,
+    build_my_membership_message,
     due_reminders,
+    find_subscriptions,
     load_sent,
     load_subscriptions,
     mark_sent,
@@ -77,6 +80,34 @@ class RenewalReminderCog(commands.Cog):
 
     def cog_unload(self) -> None:
         self._reminder_loop.cancel()
+
+    @app_commands.command(
+        name="my_membership", description="查看我的 bigTreeSignal 会员到期时间"
+    )
+    async def my_membership(self, interaction: discord.Interaction) -> None:
+        """会员自查到期时间：按 Discord ID 查订阅快照，查不到再按
+        credit 台账绑定的 TV 用户名回退。结果只给本人看（ephemeral）。"""
+        uid = interaction.user.id
+        subs = load_subscriptions()
+        mine = find_subscriptions(subs, discord_id=uid)
+        if not mine:
+            tv = None
+            try:
+                key = credit.resolve_by_discord(uid)
+                if key:
+                    info = credit.get_account_info(key) or {}
+                    tv = info.get("tv_username") or key
+            except Exception as exc:
+                logger.warning("my_membership: tv lookup failed %s: %s", uid, exc)
+            if tv:
+                mine = find_subscriptions(subs, tv_username=tv)
+        balance = 0.0
+        if mine:
+            balance = _credit_balance(mine[0])
+        today = datetime.now(_TORONTO).date()
+        await interaction.response.send_message(
+            build_my_membership_message(mine, today, balance), ephemeral=True
+        )
 
     @tasks.loop(time=time(hour=10, minute=0, tzinfo=_TORONTO))
     async def _reminder_loop(self) -> None:
