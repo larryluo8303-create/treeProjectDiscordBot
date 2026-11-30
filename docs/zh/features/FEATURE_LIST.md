@@ -655,3 +655,17 @@
 - **说明：** 订阅为手动收款（PayPal/支付宝/微信），促销返的 credit 需要一个不会扯皮的账本。以 Discord ID 为主键（可绑定 TradingView ID），每笔发放/抵扣都记账（时间、金额、原因、操作人），余额 2 位小数。管理员命令：`!grant_credit @成员 金额 原因`（发放，自动 DM 通知用户）、`!use_credit @成员 金额 原因`（续费抵扣，余额不足报错不扣款）、`!link_tv @成员 TV用户名`（绑定 TV）；用户自查：`/my_credit`（ephemeral 仅自己可见，显示余额 + TV 绑定 + 最近 5 笔）。促销结束后 owner 提供 ID 名单（discord_id,tv_username,amount,reason CSV），`import_credits.py --dry-run` 预览后批量导入
 - **配置：** 无（`CREDIT_STATE_FILE` 环境变量可覆盖存储路径，仅测试用）
 - **命令：** `!grant_credit` / `!use_credit` / `!link_tv`（管理员）、`/my_credit`（所有用户）
+
+### 77. 会员到期续订提醒（Renewal Reminder DMs）
+
+- **文件：** `bot/renewal_reminders.py`（纯逻辑：门槛/促销/文案）、`bot/renewal_reminder_cog.py`（每日定时 Cog）、`ops/sync_member_subscriptions.py`（会员名单同步）、`ops/renewal_reminders_preview.py`（离线预览，不发消息）
+- **说明：** 每天多伦多时间 10:00 扫一遍会员到期名单，在到期前 30 天 / 7 天 / 1 天各给会员发一条 DM 提醒续订（每人每档只发一次，漏跑只补最近一档、不连环补发；已过期不发；发送失败如关私信记 failed、同档不重试）。名单来自会员记账 App 导出，经 sync 脚本生成 `data/member_subscriptions.json`（TV 用户名 + 版本 + 到期日，Discord ID 按 Credit 台账的绑定反查；没绑 Discord 的会员跳过），App 里新增/续订后需重跑 sync 刷新。发送记录持久化在 `data/renewal_reminders_sent.json`（key = `discord_id|到期日|门槛`）。文案口径（owner 定版）：必须写明到期日与剩余天数；Full 版会员只发 Full 价格、ETF 版会员发两个版本价格（留升级路径）；会员有 credit 余额时附余额行，提示可抵扣续费并引导 `/my_credit` 自查；续订从原到期日顺延。促销期文案带折扣价与返 credit：黑五 11/20–11/30 返 10%、圣诞 12/1–12/26 返 5%（ETF 1/2/3 年 $420/$780/$1,050，Full $1,250/$2,180/$2,670）；非促销期只报 1 年价（ETF $420/年、Full $1,250/年）
+- **配置：** `RENEWAL_REMINDERS_ENABLED`（默认 true，设 false/0 关闭整轮）；促销期与价格表在 `bot/renewal_reminders.py` 的 `PROMO_PERIODS` / `ETF_PRICES` / `FULL_PRICES` 常量里改
+- **命令：** 无用户命令（全自动）；运维：`python3 ops/sync_member_subscriptions.py <app_members.json>` 同步名单、`python3 ops/renewal_reminders_preview.py [--today YYYY-MM-DD]` 预览某日应发名单与文案
+
+### 78. 会员到期时间自查（/my_membership）
+
+- **文件：** `bot/renewal_reminder_cog.py`（斜杠命令）、`bot/renewal_reminders.py`（纯逻辑：`find_subscriptions` / `format_membership_status` / `build_my_membership_message`）、`tests/test_renewal_lookup.py`（测试）
+- **说明：** 会员在 Discord 里打 `/my_membership` 即可自查会员到期时间，结果 ephemeral 仅本人可见。显示：版本（ETF 版 / Full 版）+ TradingView 用户名、到期日、剩余天数（今天到期会标注、已过期显示过期天数）；有 credit 余额时附余额行提示可抵扣续费。查询读与续订提醒同一份快照 `data/member_subscriptions.json`：先按 Discord ID 匹配，查不到再按 Credit 台账绑定的 TradingView 用户名回退；两样都查不到时提示私信群主绑定 TV 用户名。同一会员有多条记录时逐条列出、不擅自合并。快照需在记账 App 更新后重跑 sync 才会跟着新（同 #77）
+- **配置：** 无（随 RenewalReminderCog 一起加载，不受 `RENEWAL_REMINDERS_ENABLED` 影响，关掉提醒不影响自查）
+- **命令：** `/my_membership`（所有用户）
