@@ -442,7 +442,7 @@ class YouTubeMonitorCog(commands.Cog):
             resp = await self._openai.chat.completions.create(
                 model=LLM_MODEL,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=800,
+                max_completion_tokens=800,
                 temperature=0.5,
             )
             content = resp.choices[0].message.content
@@ -641,7 +641,7 @@ class YouTubeMonitorCog(commands.Cog):
             resp = await self._openai.chat.completions.create(
                 model=LLM_MODEL,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=600,
+                max_completion_tokens=600,
                 temperature=0.5,
             )
             content = resp.choices[0].message.content

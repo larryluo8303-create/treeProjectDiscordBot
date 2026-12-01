@@ -68,7 +68,7 @@ async def generate_daily_summary(
                 {"role": "system", "content": _DAILY_SYSTEM_PROMPT},
                 {"role": "user", "content": f"以下是频道主今天的所有消息和回复，请总结重点：\n\n{messages_text}"},
             ],
-            max_tokens=2000,
+            max_completion_tokens=2000,
             temperature=0.4,
         )
         return (response.choices[0].message.content or "").strip()

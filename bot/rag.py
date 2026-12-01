@@ -397,12 +397,16 @@ async def _openai_chat_with_retry(
     Returns the raw response text, or ``None`` if the model returns no
     content.  Records SLA success/failure once per logical request.
     """
+    # NOTE: send max_completion_tokens, not max_tokens — newer models
+    # (gpt-5.4-mini, gpt-6-luna) reject max_tokens with a 400, while
+    # gpt-4o-mini accepts max_completion_tokens too (verified 2026-12-01),
+    # so this stays rollback-safe by env change alone.
     # Attempt 1
     try:
         response = await openai_client.chat.completions.create(
             model=model,
             messages=messages,
-            max_tokens=max_tokens,
+            max_completion_tokens=max_tokens,
             temperature=temperature,
         )
         _record_openai_call(True)
@@ -415,7 +419,7 @@ async def _openai_chat_with_retry(
                 response = await openai_client.chat.completions.create(
                     model=model,
                     messages=messages,
-                    max_tokens=max_tokens,
+                    max_completion_tokens=max_tokens,
                     temperature=temperature,
                 )
                 _record_openai_call(True)
@@ -440,7 +444,7 @@ async def _openai_chat_with_retry(
             response = await openai_client.chat.completions.create(
                 model=model,
                 messages=messages,
-                max_tokens=max_tokens,
+                max_completion_tokens=max_tokens,
                 temperature=temperature,
             )
             _record_openai_call(True)

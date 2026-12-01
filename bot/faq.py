@@ -96,7 +96,7 @@ async def generate_faq(
             model=LLM_MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
-            max_tokens=2000,
+            max_completion_tokens=2000,
         )
         raw = (response.choices[0].message.content or "").strip()
 

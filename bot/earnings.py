@@ -22,7 +22,7 @@ import aiohttp
 import discord
 from discord.ext import commands, tasks
 
-from bot.config import EARNINGS_CHANNEL_ID, EARNINGS_ENABLED, EARNINGS_TICKERS
+from bot.config import EARNINGS_CHANNEL_ID, EARNINGS_ENABLED, EARNINGS_TICKERS, LLM_MODEL
 from bot.utils import atomic_json_write, data_path
 
 logger = logging.getLogger(__name__)
@@ -155,9 +155,9 @@ async def build_digest(ticker: str, flash_text: str, openai_client) -> str | Non
     prompt = prompt.replace("{{ticker}}", ticker).replace("{{quarter}}", quarter)
     try:
         resp = await openai_client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=LLM_MODEL,
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=400,
+            max_completion_tokens=400,
             temperature=0.2,
         )
         text = (resp.choices[0].message.content or "").strip()

@@ -51,6 +51,7 @@ from discord.ext import commands
 from bot.config import (
     EXCLUDED_CHANNEL_IDS,
     KEYWORD_ALERT_ENABLED,
+    LLM_MODEL,
     OWNER_USER_ID,
     PROMO_CHANNEL_IDS,
     PROMO_ENABLED,
@@ -1658,7 +1659,7 @@ class BotCommands(commands.Cog):
         try:
             summary = await _openai_chat_with_retry(
                 self.openai_client,
-                model="gpt-4o-mini",
+                model=LLM_MODEL,
                 messages=[
                     {"role": "system", "content": "你是一个社群讨论摘要助手。请用简洁的中文总结以下讨论的要点，列出关键观点。不超过500字。"},
                     {"role": "user", "content": f"请总结以下讨论：\n\n{conversation_text}"},

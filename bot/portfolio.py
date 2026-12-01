@@ -225,7 +225,7 @@ class PortfolioCog(commands.Cog):
                     resp = await self.openai_client.chat.completions.create(
                         model=LLM_MODEL,
                         messages=[{"role": "user", "content": _DIAGNOSE_PROMPT.format(metrics=metrics_txt)}],
-                        max_tokens=600,
+                        max_completion_tokens=600,
                         temperature=0.3,
                     )
                     diagnosis = (resp.choices[0].message.content or "").strip()
