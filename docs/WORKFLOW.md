@@ -17,13 +17,21 @@
 - 新功能 / 修复一律从最新 `main` 拉分支，PR 的 base 必须是 `main`。
 - 不再维护长期的生产分支；任何代码先进入 `main`，再部署。
 
+## Issue 追踪
+
+- 需求、bug、待办一律开 GitHub Issue 记录，不只留在聊天里。
+- 每个 PR 关联它解决的 Issue（PR 描述写 `Closes #编号`），合并后 Issue 自动关闭。
+- 标签：`bug` / `enhancement` / `ops`（运维）/ `config`（多半需要 Larry 动手）/ `tech-debt`。
+
 ## PR 流程
 
 1. Claude Code 按 `.github/pull_request_template.md` 写 PR 描述。**PR 描述就是交接合同**：改了什么、测试结果、部署注意（含 `.env` 等配置变更）都必须写明，没写的视为没有。
 2. 审查（见分档）。审出的问题在原 PR 里修完、测试重跑通过后，才进入下一步。
 3. Larry 批准后，Muse 合并 PR 到 `main`。
 4. Muse 部署：拉最新 `main` → 跑全量测试 → 锁内重启 bot → 上线验证（单实例、登录计数 +1、斜杠命令同步、锁 FREE 且 bot 未继承锁 fd）。
-5. 运行中发现的问题，回到第 1 步开新 PR，形成闭环。
+5. 每次部署打 tag：`deploy-YYYY-MM-DD`（同日多次加 `-2`、`-3`）。回滚 = 把工作树切到上一个 deploy tag 并重启。
+6. 运行时数据（`data/*.json`）不入仓，由 Muse 侧每日自动备份（保留 14 天），部署大改前另做一次手动备份。
+7. 运行中发现的问题，回到第 1 步开新 PR，形成闭环。
 
 ## 审查分档
 
