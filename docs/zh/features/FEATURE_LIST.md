@@ -426,6 +426,7 @@
 - **文件：** `bot/news_feed.py`, `bot/config.py`
 - **说明：** 每 30 秒轮询金十数据 Flash API，将重要市场快讯（如央行决议、非农数据、突发事件）自动推送到指定 Discord 频道。重要快讯以 Embed 富文本格式展示，普通快讯以纯文本发送。支持去重、广告过滤、多频道推送。Bot 重新上线或 Discord 重连时自动回填离线期间（默认 24 小时内，最多 50 条）错过的重要快讯；发帖成功后才推进 `last_id`，避免漏发
 - **配置：** `NEWS_FEED_ENABLED=true`, `NEWS_CHANNEL_IDS=频道ID1,频道ID2`, `NEWS_POLL_INTERVAL_SECONDS=30`, `NEWS_IMPORTANT_ONLY=true`, `NEWS_BACKFILL_HOURS=24`（离线超过 24 小时或单次超过 50 条重要快讯时，更早的不会补发）
+- **当前路由（2026-09-29）：** 新闻频道 = `#时事新闻`（1554564605047476336），只收金十快讯；盘前简报、宏观提醒、公司公告、个股异动发 `#bigtreesignal_ai`（各自显式指定频道 ID，不再跟随新闻频道）
 
 ### 50. 每周重點總結（Weekly Summary）
 
@@ -513,12 +514,13 @@
 - **配置：** `INTENT_CONVERT_ENABLED=true`, `INTENT_NOTIFY_OWNER=true`, `INTENT_LEAD_ROLE_ID=身份组ID`（0 表示不加身份组）, `SIGNAL_PRODUCT_URL`, `FREE_TRIAL_ENABLED`, `FREE_TRIAL_URL`
 - **使用：** 自动触发。占位链接（如 `your-product-url.com`）不会生成按钮，需换成真实 URL
 
-### 58. 新人 24–72 小时转化 drip
+### 58. 新人 onboarding DM 序列（Day 0 / 1 / 3）
 
 - **文件：** `bot/welcome_flow.py`, `bot/acquisition.py`, `bot/acquisition_cog.py`
-- **说明：** 新成员加入后立即欢迎 DM（含 `/faq` `/ask` `/signal`）。若已配置 `PROMO_NOTIFY_ROLE_IDS`，欢迎私信会带「领取通知 / 取消订阅」按钮。之后按延迟发送：最新日/视频摘要（证明有价值）→ 产品 CTA + 用户评价 → 第 3 天轻量提醒。任务写入 `data/welcome_drip.json`，Bot 重启不会丢失。已有 VIP 身份组则停止后续 drip
-- **配置：** `WELCOME_FLOW_ENABLED=true`, `WELCOME_VALUE_DELAY_SECONDS=14400`（4 小时）, `WELCOME_CTA_DELAY_SECONDS=86400`（次日）, `WELCOME_REMINDER_DELAY_SECONDS=259200`（第 3 天）
+- **说明：** Day 0 加入即刻欢迎 DM（精华入口：`#信号说明`、`/faq`、`/ask`、`/signal`，附 15 天试用说明；配置了 `PROMO_NOTIFY_ROLE_IDS` 时带「领取通知 / 取消订阅」按钮）。Day 1 发免费体验信号（最新价值内容）。Day 3 发付费 CTA + 用户评价。任务写入 `data/welcome_drip.json`，Bot 重启不丢失；成员退群自动取消未发送任务；已有 VIP 身份组则停止后续 drip
+- **配置：** `WELCOME_FLOW_ENABLED=true`, `ONBOARD_DAY1_DELAY_SECONDS=86400`（第 1 天）, `ONBOARD_DAY3_DELAY_SECONDS=259200`（第 3 天）
 - **使用：** 打开 `WELCOME_FLOW_ENABLED` 后自动对每位新成员执行。延迟单位为秒，从加入时刻起算
+- **运维手册：** [`INVITE_REWARDS_TRIAL.md`](../growth/INVITE_REWARDS_TRIAL.md)
 
 ### 59. YouTube 摘要转化按钮
 
@@ -527,13 +529,14 @@
 - **配置：** `SIGNAL_PRODUCT_URL`, `FREE_TRIAL_ENABLED`, `FREE_TRIAL_URL`, `YOUTUBE_SUMMARY_CHANNELS`
 - **使用：** 新视频自动 ingest 后随摘要发出；补发见第 56 项
 
-### 60. 邀请裂变 / 专属邀请链接
+### 60. 邀请追踪 / 排行榜 / 奖励
 
-- **文件：** `bot/acquisition.py`, `bot/acquisition_cog.py`, `bot/commands.py`
-- **说明：** 成员使用 `/invite` 生成专属 Discord 邀请。Bot 在有人加入时对比邀请码使用次数，记录邀请人。达到阈值可自动授予奖励身份组。需要 Bot 具备创建/查看邀请权限，并开启 Server Members Intent
-- **配置：** `INVITE_TRACKING_ENABLED=true`, `INVITE_REWARD_THRESHOLD=3`, `INVITE_REWARD_ROLE_ID=身份组ID`（0 表示不发奖励身份组）
-- **命令：** `/invite`
+- **文件：** `bot/acquisition.py`, `bot/acquisition_cog.py`, `bot/commands.py`, `bot/timed_roles.py`
+- **说明：** 成员用 `/invite` 生成专属邀请链接；有人加入时 Bot 对比邀请码 `uses` 增量归因。奖励：累计邀请 ≥ `INVITE_ETF_MIN_COUNT`（默认 5）→ ETF 会员身份组 30 天（DM 通知，过期 30 天后可重复获得）；每月 1 号结算近 30 天 Top `INVITE_TOPN_COUNT`（默认 5）→ full 会员身份组 30 天（幂等结算，失败重试）。已有付费 cohort 身份组的成员跳过。需要 Bot 具备「管理服务器」（读邀请列表）、「管理身份组」、「创建邀请」权限，且 Bot 身份组位置高于奖励身份组
+- **配置：** `INVITE_TRACKING_ENABLED=true`, `INVITE_ETF_REWARD_ROLE_ID`, `INVITE_ETF_MIN_COUNT=5`, `INVITE_FULL_REWARD_ROLE_ID`, `INVITE_TOPN_COUNT=5`, `INVITE_REWARD_DAYS=30`
+- **命令：** `/invite`、`/invite_leaderboard`、`/my_invites`
 - **使用：** 成员在任意服务器频道执行 `/invite`，获得仅自己可见的专属链接
+- **运维手册：** [`INVITE_REWARDS_TRIAL.md`](../growth/INVITE_REWARDS_TRIAL.md)
 
 ### 61. 转化漏斗看板
 
@@ -569,3 +572,100 @@
 - **命令：** `/views hours:24`
 - **注意：** 与 `/daily_summary`、`/pin_summary` 不同：只总结频道主观点，当场发到执行命令的频道
 
+### 64. 限时身份组引擎与 15 天只读体验
+
+- **文件：** `bot/timed_roles.py`, `bot/acquisition_cog.py`
+- **说明：** 通用的过期身份组引擎：发放记录持久化在 `data/timed_roles.json`，每 5 分钟扫一次回收到期身份组。支撑 (a) 邀请奖励 与 (b) 新人试用：新人加入自动获得 `新人体验15天` 身份组（Bot 启动时自动创建），在会员频道只读（`view_channel` 允许、`send_messages` 拒绝），`TRIAL_GRANT_DAYS`（默认 15）天后自动收回。名字匹配 `^懒人.*\d` 的付费 cohort 身份组受保护，不会被过期回收误删；退群成员的未到期记录标记取消。缺「管理身份组」权限时所有特权调用只记警告日志、不崩溃
+- **配置：** `TRIAL_ROLE_NAME=新人体验15天`, `TRIAL_MEMBER_CHANNEL_IDS`（逗号分隔）, `TRIAL_GRANT_DAYS=15`
+- **运维手册：** [`INVITE_REWARDS_TRIAL.md`](../growth/INVITE_REWARDS_TRIAL.md)
+
+
+### 65. 财报速读（Earnings Digest）
+
+- **文件：** `bot/earnings.py`
+- **说明：** 金十快讯轮询时扫描**全部**快讯（不受 important 过滤限制），匹配到关注公司的财报快讯（含 EPS/营收等硬指标数字）后，用 LLM 提取 EPS vs 预期、营收 vs 预期、超预期百分比、下季度/全年指引，生成中文速读发到 `#财报速读` 频道。同公司同财报季只发一次（`data/earnings_posted.json` 去重）。点评只做事实总结，不给买卖建议
+- **配置：** `EARNINGS_ENABLED=true`, `EARNINGS_CHANNEL_ID`, `EARNINGS_TICKERS`（逗号分隔，如 `NVDA,AAPL,MSFT,AMZN,GOOGL,META,TSLA,AMD,AVGO,MU,COIN,MSTR`）
+
+### 66. 财报日历提醒（Earnings Calendar Reminders）
+
+- **文件：** `bot/earnings.py`（`EarningsCalendarCog`）
+- **说明：** 每 6 小时查 Nasdaq 财报日历 API，关注公司在**财报前 1 天**发预告、**当天早上**再提醒一次，内容含发布日期、财季、市场预期 EPS（及机构家数）、盘前/盘后，发到 `#财报速读`。去重记录 `data/earnings_calendar_reminded.json`
+- **配置：** 沿用 `EARNINGS_ENABLED` / `EARNINGS_CHANNEL_ID` / `EARNINGS_TICKERS`
+
+### 67. 个股异动推送（Movers Alerts）
+
+- **文件：** `bot/movers.py`（`MoversCog`）
+- **说明：** 美股盘中（周一至周五 9:30–16:00 ET）每 15 分钟查 Yahoo 行情，关注公司相对昨收涨跌达到阈值即推送（默认 ±3% 首报、±5% 升级），附带金十相关快讯标题作可能原因。每天每档阈值只推一次（`data/movers_alerted.json`，7 天自动清理）。休市日自动跳过（用报价时间戳判断，避免 stale 价格误报）
+- **配置：** `MOVERS_ENABLED=true`, `MOVERS_CHANNEL_ID`（默认用新闻频道；2026-09-29 起显式指定 `#bigtreesignal_ai`，异动推送作为信号留在原频道）, `MOVERS_THRESHOLD_PCT=3.0`, `MOVERS_ESCALATE_PCT=5.0`, `MOVERS_POLL_MINUTES=15`
+
+### 68. 持仓诊断小工具（/持仓诊断）
+
+- **文件：** `bot/portfolio.py`（`PortfolioCog`）
+- **说明：** 群员执行 `/持仓诊断` 并输入如 `NVDA:30,TSLA:20,AAPL:50`（代码:权重%，2–10 只），Bot 拉取 6 个月日线（优先复权价）计算 HHI 集中度、平均两两相关性、组合年化波动率、近 6 个月回报、行业分布，再由 LLM 生成中文结构化诊断（集中度/相关性/波动率/行业偏向 + 风格总结 + 风险点）。结果 **ephemeral 仅自己可见**，不给买卖建议，强制附带「不构成投资建议」声明
+- **使用：** `/持仓诊断 持仓:NVDA:30,TSLA:20,AAPL:50`
+- **命令：** `/持仓诊断`
+
+### 69. 盘前简报（Pre-market Briefing）
+
+- **文件：** `bot/premarket.py`（`PremarketCog`）
+- **说明：** 每个交易日 8:30 ET 自动发一条盘前简报到 `#bigtreesignal_ai`：股指期货（标普/纳指）+ VIX、今日宏观事件、今日关注公司财报、关注公司盘前异动（默认 ±2%）。休市日自动改为发一条"今日休市"短消息。每天只发一次（`data/premarket_briefed.json` 去重）。期货数据时间戳非当日则判定为休市
+- **配置：** `PREMARKET_ENABLED=true`, `PREMARKET_CHANNEL_ID`（默认用新闻频道）, `PREMARKET_THRESHOLD_PCT=2.0`
+
+### 70. 宏观事件日历提醒（Macro Calendar Reminders）
+
+- **文件：** `bot/macro.py`（`MacroCog`）
+- **说明：** 内置 FOMC 议息决议、CPI、非农、PCE 的发布日历（2026-09-29 按 federalreserve.gov / BLS / BEA 官网日历核实：2026 年无政府停摆，BLS/BEA 日历正常；2025 年 43 天停摆的影响不要套用到 2026），每个事件**前 1 天发预告、当天早上再提醒一次**，发到 `#bigtreesignal_ai`。去重记录 `data/macro_reminded.json`（7 天自动清理）。BLS/BEA 更新日期后需同步修改 `EVENTS` 列表
+- **配置：** `MACRO_ENABLED=true`, `MACRO_CHANNEL_ID`（默认用新闻频道）
+
+### 71. 个股技术面速览（/技术面）
+
+- **文件：** `bot/technicals.py`（`TechnicalsCog`）
+- **说明：** 群员执行 `/技术面` 输入股票代码，Bot 拉取 1 年日线计算 RSI(14)、MACD(12,26,9)、股价相对 MA20/MA50/MA200 位置、最新成交量相对 20 日均量倍数，纯客观指标展示（附超买/超卖等中性标签；金叉/死叉只在刚形成交叉的 K 线标注，其余显示 DIF 在 DEA 上方/下方），不给结论、不给买卖建议。结果 **ephemeral 仅自己可见**，强制附带「不构成投资建议」声明
+- **命令：** `/技术面 代码:NVDA`
+
+### 72. 快速报价（/报价）
+
+- **文件：** `bot/technicals.py`（`TechnicalsCog`）
+- **说明：** 群员执行 `/报价` 输入股票代码，返回现价、相对昨收涨跌幅、今开/最高/最低/成交量，以及盘前/盘后价格（如有）。结果 **ephemeral 仅自己可见**，强制附带「不构成投资建议」声明
+- **命令：** `/报价 代码:NVDA`
+
+### 73. 公司公告监控（Corporate Announcements）
+
+- **文件：** `bot/announcements.py`（挂在 `NewsFeedCog` 快讯扫描链上）
+- **说明：** 金十快讯轮询时扫描**全部**快讯（不受 important 过滤限制），匹配到关注公司的**股票回购、增发/配股/融资、分析师评级变化**（上调/下调评级、目标价调整）即发短提醒到 `#bigtreesignal_ai`，附快讯原文摘要。财报类快讯由财报速读处理，此处自动跳过避免重复。股票代码按独立词匹配（`MU` 不会命中 `musk`，`COIN` 不会命中 `bitcoin`）；央行逆回购操作不计入"股票回购"。按快讯 ID 去重（`data/announcements_posted.json`）
+- **配置：** `ANNOUNCE_ENABLED=true`, `ANNOUNCE_CHANNEL_ID`（默认用新闻频道），沿用 `EARNINGS_TICKERS` 关注列表
+
+### 74. ⭐ 私信 DM 群发触达（DM Broadcast）【本期重点】
+
+- **文件：** `bot-ops/dm_broadcast.py`（独立脚本，不依赖线上 Bot）、`bot/trial_cog.py`（按钮交互）
+- **说明：** 群公告（含 @everyone）实测只能触达几十人，本功能是"让一条推广消息触达每一个成员"的标准打法：Bot 给全员逐个发推广私信，附 ✅ 按钮，点击即参与。四层触达：①分批 DM（主力，节流 8–12 秒/条、每天上限 400 条，约 10 天发完 5000 人，429 按 Retry-After 退避）；②行为触发 DM（新加入/首条发言/首次 reaction 时各发一次，打开率最高）；③群公告备份（覆盖关闭私信的人）；④推广大使人传人。合规红线：每条 DM 带退订（回复 STOP 永久退订）、同一主题每人最多 1 次群发 + 1 次触发。状态文件断点续跑、幂等，DM 关闭名单单独输出走公告补。详见 `docs/zh/growth/DM_OUTREACH_PLAN.md`
+- **配置：** 独立脚本读 `~/workspace/user/files/env.txt` 的 Token；`--dry-run` 预览不真发
+- **使用：** `python3 bot-ops/dm_broadcast.py --dry-run` 预览 → `python3 bot-ops/dm_broadcast.py` 正式分批发送
+
+### 75. 免费试用一个月（信号体验 / Trial30）
+
+- **文件：** `bot/trial_cog.py`, `bot/trial_config.py`
+- **说明：** 为期一个月的免费信号体验活动。用户在群里发 `!试用` 或点击推广 DM 中的 ✅ 按钮 → Bot 查资格（非付费会员、终身一次、Discord 账号注册 ≥30 天）→ 立即发放「信号体验」身份组（7 个会员频道只读，2026-12-31 前有效）→ 30 天计时启动。随后 Bot DM 引导用户私信群主发送分享截图 + TradingView 用户名，群主在 TradingView 手动开通 ETF 指标权限后执行 `!tvdone @用户 <TV用户名>` 标记。六次转化 drip（Day1/7/14/21/25/30）自动推进转付费；30 天到期自动收回身份组并挂「体验过期」标记。安全开关 `TRIAL30_ENABLED`（默认 false）
+- **配置：** `TRIAL30_ENABLED=true`, `TRIAL_CAMPAIGN_END=2026-12-31`, `TRIAL30_INVITE_LINK`
+- **命令：** `!试用`（用户）、`!tvdone @用户 TV用户名`（管理员）
+
+### 76. bigTreeSignal Credit 台账（Credit Ledger）
+
+- **文件：** `bot/credit.py`（纯 ledger 逻辑）、`bot/credit_cog.py`（命令）、`bot-ops/import_credits.py`（批量导入脚本）
+- **说明：** 订阅为手动收款（PayPal/支付宝/微信），促销返的 credit 需要一个不会扯皮的账本。以 Discord ID 为主键（可绑定 TradingView ID），每笔发放/抵扣都记账（时间、金额、原因、操作人），余额 2 位小数。管理员命令：`!grant_credit @成员 金额 原因`（发放，自动 DM 通知用户）、`!use_credit @成员 金额 原因`（续费抵扣，余额不足报错不扣款）、`!link_tv @成员 TV用户名`（绑定 TV）；用户自查：`/my_credit`（ephemeral 仅自己可见，显示余额 + TV 绑定 + 最近 5 笔）。促销结束后 owner 提供 ID 名单（discord_id,tv_username,amount,reason CSV），`import_credits.py --dry-run` 预览后批量导入
+- **配置：** 无（`CREDIT_STATE_FILE` 环境变量可覆盖存储路径，仅测试用）
+- **命令：** `!grant_credit` / `!use_credit` / `!link_tv`（管理员）、`/my_credit`（所有用户）
+
+### 77. 会员到期续订提醒（Renewal Reminder DMs）
+
+- **文件：** `bot/renewal_reminders.py`（纯逻辑：门槛/促销/文案）、`bot/renewal_reminder_cog.py`（每日定时 Cog）、`ops/sync_member_subscriptions.py`（会员名单同步）、`ops/renewal_reminders_preview.py`（离线预览，不发消息）
+- **说明：** 每天多伦多时间 10:00 扫一遍会员到期名单，在到期前 30 天 / 7 天 / 1 天各给会员发一条 DM 提醒续订（每人每档只发一次，漏跑只补最近一档、不连环补发；已过期不发；发送失败如关私信记 failed、同档不重试）。名单来自会员记账 App 导出，经 sync 脚本生成 `data/member_subscriptions.json`（TV 用户名 + 版本 + 到期日，Discord ID 按 Credit 台账的绑定反查；没绑 Discord 的会员跳过），App 里新增/续订后需重跑 sync 刷新。发送记录持久化在 `data/renewal_reminders_sent.json`（key = `discord_id|到期日|门槛`）。文案口径（owner 定版）：必须写明到期日与剩余天数；Full 版会员只发 Full 价格、ETF 版会员发两个版本价格（留升级路径）；会员有 credit 余额时附余额行，提示可抵扣续费并引导 `/my_credit` 自查；续订从原到期日顺延。促销期文案带折扣价与返 credit：黑五 11/20–11/30 返 10%、圣诞 12/1–12/26 返 5%（ETF 1/2/3 年 $420/$780/$1,050，Full $1,250/$2,180/$2,670）；非促销期只报 1 年价（ETF $420/年、Full $1,250/年）
+- **配置：** `RENEWAL_REMINDERS_ENABLED`（默认 true，设 false/0 关闭整轮）；促销期与价格表在 `bot/renewal_reminders.py` 的 `PROMO_PERIODS` / `ETF_PRICES` / `FULL_PRICES` 常量里改
+- **命令：** 无用户命令（全自动）；运维：`python3 ops/sync_member_subscriptions.py <app_members.json>` 同步名单、`python3 ops/renewal_reminders_preview.py [--today YYYY-MM-DD]` 预览某日应发名单与文案
+
+### 78. 会员到期时间自查（/my_membership）
+
+- **文件：** `bot/renewal_reminder_cog.py`（斜杠命令）、`bot/renewal_reminders.py`（纯逻辑：`find_subscriptions` / `format_membership_status` / `build_my_membership_message`）、`tests/test_renewal_lookup.py`（测试）
+- **说明：** 会员在 Discord 里打 `/my_membership` 即可自查会员到期时间，结果 ephemeral 仅本人可见。显示：版本（ETF 版 / Full 版）+ TradingView 用户名、到期日、剩余天数（今天到期会标注、已过期显示过期天数）；有 credit 余额时附余额行提示可抵扣续费。查询读与续订提醒同一份快照 `data/member_subscriptions.json`：先按 Discord ID 匹配，查不到再按 Credit 台账绑定的 TradingView 用户名回退；两样都查不到时提示私信群主绑定 TV 用户名。同一会员有多条记录时逐条列出、不擅自合并。快照需在记账 App 更新后重跑 sync 才会跟着新（同 #77）
+- **配置：** 无（随 RenewalReminderCog 一起加载，不受 `RENEWAL_REMINDERS_ENABLED` 影响，关掉提醒不影响自查）
+- **命令：** `/my_membership`（所有用户）

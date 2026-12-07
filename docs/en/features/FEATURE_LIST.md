@@ -426,6 +426,7 @@ All settings are configured via the `.env` file; see `.env.example` for a full s
 - **Files:** `bot/news_feed.py`, `bot/config.py`
 - **Description:** Poll Jin10 Flash API every 30 seconds and push important market flashes (e.g. central bank decisions, NFP, breaking events) to designated Discord channels. Important flashes use Embed rich format; normal flashes are plain text. Supports dedupe, ad filtering, multi-channel push. On bot reconnect, backfills important flashes missed while offline (default last 24 hours, max 50). `last_id` advances only after a successful post to avoid gaps
 - **Config:** `NEWS_FEED_ENABLED=true`, `NEWS_CHANNEL_IDS=channelId1,channelId2`, `NEWS_POLL_INTERVAL_SECONDS=30`, `NEWS_IMPORTANT_ONLY=true`, `NEWS_BACKFILL_HOURS=24` (if offline longer than 24 hours or more than 50 important flashes, older ones are not backfilled)
+- **Current routing (2026-09-29):** news channel = `#时事新闻` (1554564605047476336), Jin10 flashes only; pre-market briefing, macro reminders, corporate announcements and stock movers go to `#bigtreesignal_ai` (each pinned via explicit channel ID, no longer following the news channel)
 
 ### 50. Weekly Summary
 
@@ -513,12 +514,13 @@ All settings are configured via the `.env` file; see `.env.example` for a full s
 - **Config:** `INTENT_CONVERT_ENABLED=true`, `INTENT_NOTIFY_OWNER=true`, `INTENT_LEAD_ROLE_ID=roleId` (0 = do not assign role), `SIGNAL_PRODUCT_URL`, `FREE_TRIAL_ENABLED`, `FREE_TRIAL_URL`
 - **Usage:** Automatic. Placeholder links (e.g. `your-product-url.com`) will not generate buttons — replace with real URLs
 
-### 58. New-Member 24–72 Hour Conversion Drip
+### 58. New-Member Onboarding DM Sequence (Day 0 / 1 / 3)
 
 - **Files:** `bot/welcome_flow.py`, `bot/acquisition.py`, `bot/acquisition_cog.py`
-- **Description:** Immediate welcome DM after join (with `/faq` `/ask` `/signal`). If `PROMO_NOTIFY_ROLE_IDS` is set, welcome DM includes Opt in / Unsubscribe buttons. Then delayed sends: latest daily/video summary (prove value) → product CTA + testimonials → light day-3 reminder. Tasks persist in `data/welcome_drip.json` across restarts. VIP role holders stop further drip
-- **Config:** `WELCOME_FLOW_ENABLED=true`, `WELCOME_VALUE_DELAY_SECONDS=14400` (4 hours), `WELCOME_CTA_DELAY_SECONDS=86400` (next day), `WELCOME_REMINDER_DELAY_SECONDS=259200` (day 3)
+- **Description:** Day-0 welcome DM on join (essentials: `#信号说明`, `/faq`, `/ask`, `/signal`, plus the 15-day trial notice; Opt in / Unsubscribe buttons when `PROMO_NOTIFY_ROLE_IDS` is set). Day-1 DM: free trial signal (latest value content). Day-3 DM: paid CTA + testimonials. Jobs persist in `data/welcome_drip.json` across restarts and are cancelled when a member leaves; VIP role holders stop further drip
+- **Config:** `WELCOME_FLOW_ENABLED=true`, `ONBOARD_DAY1_DELAY_SECONDS=86400` (day 1), `ONBOARD_DAY3_DELAY_SECONDS=259200` (day 3)
 - **Usage:** With `WELCOME_FLOW_ENABLED` on, runs for every new member. Delays are in seconds from join time
+- **Ops guide:** [`INVITE_REWARDS_TRIAL.md`](../growth/INVITE_REWARDS_TRIAL.md)
 
 ### 59. YouTube Summary Conversion Buttons
 
@@ -527,13 +529,14 @@ All settings are configured via the `.env` file; see `.env.example` for a full s
 - **Config:** `SIGNAL_PRODUCT_URL`, `FREE_TRIAL_ENABLED`, `FREE_TRIAL_URL`, `YOUTUBE_SUMMARY_CHANNELS`
 - **Usage:** Sent with summaries after new-video auto-ingest; resend see item 56
 
-### 60. Invite Virality / Personal Invite Links
+### 60. Invite Tracking, Leaderboard & Rewards
 
-- **Files:** `bot/acquisition.py`, `bot/acquisition_cog.py`, `bot/commands.py`
-- **Description:** Members use `/invite` to create a personal Discord invite. On join, the bot compares invite use counts and records the inviter. Reaching a threshold can auto-grant a reward role. Requires create/view invite permissions and Server Members Intent
-- **Config:** `INVITE_TRACKING_ENABLED=true`, `INVITE_REWARD_THRESHOLD=3`, `INVITE_REWARD_ROLE_ID=roleId` (0 = no reward role)
-- **Command:** `/invite`
+- **Files:** `bot/acquisition.py`, `bot/acquisition_cog.py`, `bot/commands.py`, `bot/timed_roles.py`
+- **Description:** Members use `/invite` to create a personal Discord invite. On join, the bot diffs invite `uses` counts and records the inviter. Rewards: ≥ `INVITE_ETF_MIN_COUNT` (default 5) all-time invites → ETF membership role for 30 days (DM notified, re-earnable after a 30-day cooldown); monthly Top `INVITE_TOPN_COUNT` (default 5) by trailing-30-day invites → full membership role for 30 days, settled on the 1st (idempotent, retries on failure). Paid cohort members are skipped. Requires Manage Server (list invites), Manage Roles, Create Invite; the bot role must rank above the reward roles
+- **Config:** `INVITE_TRACKING_ENABLED=true`, `INVITE_ETF_REWARD_ROLE_ID`, `INVITE_ETF_MIN_COUNT=5`, `INVITE_FULL_REWARD_ROLE_ID`, `INVITE_TOPN_COUNT=5`, `INVITE_REWARD_DAYS=30`
+- **Commands:** `/invite`, `/invite_leaderboard`, `/my_invites`
 - **Usage:** Members run `/invite` in any server channel and get an ephemeral personal link
+- **Ops guide:** [`INVITE_REWARDS_TRIAL.md`](../growth/INVITE_REWARDS_TRIAL.md)
 
 ### 61. Conversion Funnel Dashboard
 
@@ -568,3 +571,100 @@ All settings are configured via the `.env` file; see `.env.example` for a full s
 - **Usage:** `/views` (default last 24 hours); `/views hours:48` (1–168 hours). Owner only; server text channels/threads only
 - **Command:** `/views hours:24`
 - **Note:** Unlike `/daily_summary` and `/pin_summary`: summarizes only the channel owner's views and posts immediately in the command channel
+
+### 64. Timed Role Grants & 15-Day Read-Only Trial
+
+- **Files:** `bot/timed_roles.py`, `bot/acquisition_cog.py`
+- **Description:** Generic expiring-role engine: grants persist in `data/timed_roles.json` and are revoked by a 5-minute sweep. Powers (a) invite rewards and (b) the new-member trial: joiners get the `新人体验15天` role (auto-created) with read-only access (`view_channel` allow, `send_messages` deny) to member channels, auto-revoked after `TRIAL_GRANT_DAYS` (default 15). Paid cohort roles (name matching `^懒人.*\d`) are protected from the expiry sweep; members who leave get their open grants cancelled. Every privileged Discord call degrades to a warning log without Manage Roles
+- **Config:** `TRIAL_ROLE_NAME=新人体验15天`, `TRIAL_MEMBER_CHANNEL_IDS` (comma-separated), `TRIAL_GRANT_DAYS=15`
+- **Ops guide:** [`INVITE_REWARDS_TRIAL.md`](../growth/INVITE_REWARDS_TRIAL.md)
+
+### 65. Earnings Digest
+
+- **Files:** `bot/earnings.py`
+- **Description:** Each Jin10 poll scans **all** flashes (bypassing the important-only filter) for earnings releases of watched tickers (must contain hard numbers like EPS/revenue). An LLM extracts EPS vs consensus, revenue vs consensus, beat/miss %, next-quarter/full-year guidance, and posts a structured Chinese digest to the `#财报速读` channel. One post per ticker per earnings season (`data/earnings_posted.json` dedup). Factual summary only, no trading advice
+- **Config:** `EARNINGS_ENABLED=true`, `EARNINGS_CHANNEL_ID`, `EARNINGS_TICKERS` (comma-separated, e.g. `NVDA,AAPL,MSFT,AMZN,GOOGL,META,TSLA,AMD,AVGO,MU,COIN,MSTR`)
+
+### 66. Earnings Calendar Reminders
+
+- **Files:** `bot/earnings.py` (`EarningsCalendarCog`)
+- **Description:** Polls the Nasdaq earnings calendar API every 6 hours; posts a preview **1 day before** and a reminder **on the morning of** each watched ticker's earnings (date, fiscal quarter, consensus EPS with analyst count, before/after market) to `#财报速读`. Dedup in `data/earnings_calendar_reminded.json`
+- **Config:** Reuses `EARNINGS_ENABLED` / `EARNINGS_CHANNEL_ID` / `EARNINGS_TICKERS`
+
+### 67. Stock Movers Alerts
+
+- **Files:** `bot/movers.py` (`MoversCog`)
+- **Description:** During US market hours (Mon–Fri 9:30–16:00 ET) polls Yahoo quotes every 15 minutes; alerts when a watched ticker moves vs previous close past thresholds (default ±3% first alert, ±5% escalation), with related Jin10 headlines as possible reasons. One alert per ticker per threshold per day (`data/movers_alerted.json`, auto-pruned after 7 days). Skips market holidays via quote-timestamp check to avoid stale-price false alerts
+- **Config:** `MOVERS_ENABLED=true`, `MOVERS_CHANNEL_ID` (defaults to news channel; explicitly pinned to `#bigtreesignal_ai` since 2026-09-29 — movers stay on the signal channel), `MOVERS_THRESHOLD_PCT=3.0`, `MOVERS_ESCALATE_PCT=5.0`, `MOVERS_POLL_MINUTES=15`
+
+### 68. Portfolio Diagnosis Tool (/持仓诊断)
+
+- **Files:** `bot/portfolio.py` (`PortfolioCog`)
+- **Description:** Members run `/持仓诊断` with input like `NVDA:30,TSLA:20,AAPL:50` (ticker:weight%, 2–10 holdings). The bot fetches 6 months of daily bars (adjusted closes preferred), computes HHI concentration, average pairwise correlation, annualized portfolio volatility, 6-month return and sector breakdown, then an LLM writes a structured Chinese diagnosis (concentration/correlation/volatility/sector tilt, style summary, risk points). Reply is **ephemeral (visible only to the requester)**; no buy/sell advice; always ends with a not-investment-advice disclaimer
+- **Usage:** `/持仓诊断 持仓:NVDA:30,TSLA:20,AAPL:50`
+- **Command:** `/持仓诊断`
+
+### 69. Pre-market Briefing
+
+- **Files:** `bot/premarket.py` (`PremarketCog`)
+- **Description:** Every trading day at 08:30 ET posts a pre-market briefing to `#bigtreesignal_ai`: index futures (S&P/Nasdaq) + VIX, today's macro events, today's earnings for watched tickers, and pre-market movers among watched tickers (default ±2%). On market holidays posts a short "market closed" note instead (detected via stale ES futures timestamp). Once per day (`data/premarket_briefed.json` dedup)
+- **Config:** `PREMARKET_ENABLED=true`, `PREMARKET_CHANNEL_ID` (defaults to news channel), `PREMARKET_THRESHOLD_PCT=2.0`
+
+### 70. Macro Event Calendar Reminders
+
+- **Files:** `bot/macro.py` (`MacroCog`)
+- **Description:** Built-in calendar of FOMC decisions, CPI, NFP and PCE release dates (verified 2026-09-29 against federalreserve.gov / BLS / BEA official calendars; there is no 2026 US government shutdown — the 43-day Oct–Nov 2025 shutdown's effects must not be applied to 2026). Posts a preview **1 day before** and a reminder **on the morning of** each event to `#bigtreesignal_ai`. Dedup `data/macro_reminded.json` (auto-pruned after 7 days). Update the `EVENTS` list when BLS/BEA publish new dates
+- **Config:** `MACRO_ENABLED=true`, `MACRO_CHANNEL_ID` (defaults to news channel)
+
+### 71. Technical Snapshot (/技术面)
+
+- **Files:** `bot/technicals.py` (`TechnicalsCog`)
+- **Description:** Members run `/技术面` with a ticker; the bot fetches 1 year of daily bars and computes RSI(14), MACD(12,26,9), price position vs MA20/MA50/MA200, and latest volume vs 20-day average — objective indicator display only (neutral labels like overbought/oversold; golden/death cross is only labelled on the bar where the crossover freshly forms, otherwise shows DIF above/below DEA), no conclusions, no buy/sell advice. Reply is **ephemeral (visible only to the requester)** and always ends with a not-investment-advice disclaimer
+- **Command:** `/技术面 代码:NVDA`
+
+### 72. Quick Quote (/报价)
+
+- **Files:** `bot/technicals.py` (`TechnicalsCog`)
+- **Description:** Members run `/报价` with a ticker; returns last price, % change vs previous close, open/high/low/volume, plus pre/post-market price when available. Reply is **ephemeral (visible only to the requester)** and always ends with a not-investment-advice disclaimer
+- **Command:** `/报价 代码:NVDA`
+
+### 73. Corporate Announcement Monitor
+
+- **Files:** `bot/announcements.py` (hooked into the `NewsFeedCog` flash scan chain)
+- **Description:** Scans **all** Jin10 flashes on every poll (not limited by the important-only filter); when a watched ticker has a **buyback, secondary offering/dilution, or analyst rating change** (upgrade/downgrade/target-price change), posts a short alert to `#bigtreesignal_ai` with the flash excerpt. Tickers match as standalone tokens (`MU` won't hit `musk`, `COIN` won't hit `bitcoin`); central-bank reverse-repo ops don't count as "buybacks". Earnings-type flashes are handled by the earnings digest and skipped here to avoid duplicates. Dedup by flash ID (`data/announcements_posted.json`)
+- **Config:** `ANNOUNCE_ENABLED=true`, `ANNOUNCE_CHANNEL_ID` (defaults to news channel), reuses the `EARNINGS_TICKERS` watchlist
+
+### 74. ⭐ DM Broadcast Outreach 【Feature Highlight】
+
+- **Files:** `bot-ops/dm_broadcast.py` (standalone script, does not depend on the live bot), `bot/trial_cog.py` (button interactions)
+- **Description:** Server announcements (even @everyone) only reach a few dozen members in practice. This is the standard playbook for "getting one promo message to every member": the bot DMs every member individually with a ✅ button — one click to join. Four-layer reach: ① batched DMs (primary; throttled 8–12s per message, max 400/day, ~5,000 members in ~10 days, 429 backoff per Retry-After); ② behavior-triggered DMs (on join / first message / first reaction, highest open rate); ③ server announcement as backup (covers members with DMs closed); ④ ambassador word-of-mouth. Compliance guardrails: every DM carries an opt-out (reply STOP to unsubscribe permanently), max 1 broadcast + 1 triggered DM per topic per user. Resumable state file, idempotent; DM-closed members are exported to a separate list for announcement follow-up. See `docs/zh/growth/DM_OUTREACH_PLAN.md`
+- **Config:** the standalone script reads the token from `~/workspace/user/files/env.txt`; `--dry-run` previews without sending
+- **Usage:** `python3 bot-ops/dm_broadcast.py --dry-run` to preview → `python3 bot-ops/dm_broadcast.py` for the real batched send
+
+### 75. One-Month Free Trial (信号体验 / Trial30)
+
+- **Files:** `bot/trial_cog.py`, `bot/trial_config.py`
+- **Description:** One-month free signal trial campaign. Members run `!试用` in the server or click the ✅ button in the promo DM → the bot checks eligibility (non-paying member, once per lifetime, Discord account age ≥ 30 days) → immediately grants the "信号体验" role (read-only on 7 member channels, valid through 2026-12-31) → 30-day timer starts. The bot then DMs the user to DM the owner with a share screenshot + TradingView username; the owner manually grants the ETF indicator permission on TradingView and marks it with `!tvdone @user <TV_username>`. Six conversion drips (Day 1/7/14/21/25/30) nurture toward paid conversion; on day 30 the role is auto-revoked and an "体验过期" (trial-expired) marker is applied. Kill switch `TRIAL30_ENABLED` (default false)
+- **Config:** `TRIAL30_ENABLED=true`, `TRIAL_CAMPAIGN_END=2026-12-31`, `TRIAL30_INVITE_LINK`
+- **Commands:** `!试用` (members), `!tvdone @user TV_username` (admins)
+
+### 76. bigTreeSignal Credit Ledger
+
+- **Files:** `bot/credit.py` (pure ledger logic), `bot/credit_cog.py` (commands), `bot-ops/import_credits.py` (bulk import script)
+- **Description:** Subscriptions are collected manually (PayPal/Alipay/WeChat Pay), so promo credit needs a dispute-proof ledger. Keyed by Discord ID (optionally linked to a TradingView ID); every grant/redemption is journaled (timestamp, amount, reason, operator) with balances to 2 decimals. Admin commands: `!grant_credit @member amount reason` (issues credit, DMs the user), `!use_credit @member amount reason` (redeems toward renewal; fails cleanly on insufficient balance), `!link_tv @member TV_username` (links a TradingView ID); self-service: `/my_credit` (ephemeral, shows balance + TV link + last 5 entries). After a promo the owner supplies an ID list (CSV: discord_id,tv_username,amount,reason) and `import_credits.py --dry-run` previews the bulk import
+- **Config:** none (`CREDIT_STATE_FILE` env override exists for tests only)
+- **Commands:** `!grant_credit` / `!use_credit` / `!link_tv` (admins), `/my_credit` (all members)
+
+### 77. Membership Renewal Reminder DMs
+
+- **Files:** `bot/renewal_reminders.py` (pure logic: thresholds/promos/copy), `bot/renewal_reminder_cog.py` (daily scheduled Cog), `ops/sync_member_subscriptions.py` (subscription list sync), `ops/renewal_reminders_preview.py` (offline preview, sends nothing)
+- **Description:** Every day at 10:00 America/Toronto the bot scans the membership expiry list and DMs each member a renewal reminder 30 days, 7 days, and 1 day before their subscription expires (one DM per threshold per expiry date; a missed run catches up only the latest threshold, never a burst; expired members are skipped; a failed send, e.g. DMs closed, is recorded as failed and not retried for that threshold). The list comes from the membership bookkeeping app export: the sync script builds `data/member_subscriptions.json` (TradingView username + plan version + end date; Discord ID resolved through the Credit ledger bindings; members with no Discord bound are skipped), and must be re-run after members are added or renewed in the app. Send history persists in `data/renewal_reminders_sent.json` (key = `discord_id|end_date|threshold`). Copy rules (owner-approved): the expiry date and days remaining are always stated; Full members see Full pricing only, ETF members see both plans' pricing (upgrade path); members with a credit balance get a balance line noting it can offset the renewal and pointing to `/my_credit`; renewals extend from the original expiry date. During promo windows the DM carries promo pricing and credit-back: Black Friday Nov 20–30 returns 10% credit, Christmas Dec 1–26 returns 5% (ETF 1/2/3 yr $420/$780/$1,050; Full $1,250/$2,180/$2,670); outside promos only the 1-year price is shown (ETF $420/yr, Full $1,250/yr)
+- **Config:** `RENEWAL_REMINDERS_ENABLED` (default true; false/0 disables the whole run); promo windows and price tables are constants in `bot/renewal_reminders.py` (`PROMO_PERIODS` / `ETF_PRICES` / `FULL_PRICES`)
+- **Commands:** none for members (fully automatic); ops: `python3 ops/sync_member_subscriptions.py <app_members.json>` to sync the list, `python3 ops/renewal_reminders_preview.py [--today YYYY-MM-DD]` to preview a day's recipients and copy
+
+### 78. Membership Expiry Self-Check (/my_membership)
+
+- **Files:** `bot/renewal_reminder_cog.py` (slash command), `bot/renewal_reminders.py` (pure logic: `find_subscriptions` / `format_membership_status` / `build_my_membership_message`), `tests/test_renewal_lookup.py` (tests)
+- **Description:** Members run `/my_membership` in Discord to check their own membership expiry; the reply is ephemeral (visible only to them). It shows the plan (ETF / Full) + TradingView username, the expiry date, and days remaining (flags "expires today"; expired memberships show days overdue); members with a credit balance also get a balance line noting it can offset a renewal. The lookup reads the same snapshot as the renewal reminders, `data/member_subscriptions.json`: it matches by Discord ID first, then falls back to the TradingView username bound in the Credit ledger; if neither matches, the member is told to DM the owner to get their TV username linked. Multiple records for one member are listed individually, never silently merged. The snapshot only refreshes when the sync is re-run after bookkeeping-app updates (same as #77)
+- **Config:** none (loaded with RenewalReminderCog; unaffected by `RENEWAL_REMINDERS_ENABLED` — disabling reminders does not disable self-check)
+- **Commands:** `/my_membership` (all members)

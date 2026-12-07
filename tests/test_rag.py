@@ -78,6 +78,34 @@ class TestRedactPriceLevels:
         assert "95" not in result
         assert hits > 0
 
+    def test_year_range_preserved(self):
+        text = "2020-2024年这段时间"
+        result, _ = _redact_price_levels(text)
+        assert "2020-2024年" in result
+
+    def test_iso_date_preserved(self):
+        text = "数据截至2024-01-15"
+        result, _ = _redact_price_levels(text)
+        assert "2024-01-15" in result
+
+    def test_year_month_preserved(self):
+        text = "在2024年3月见顶"
+        result, _ = _redact_price_levels(text)
+        assert "2024年3月" in result
+
+    def test_month_day_preserved(self):
+        text = "3月15日公布"
+        result, _ = _redact_price_levels(text)
+        assert "3月15日" in result
+
+    def test_year_with_price_still_redacted(self):
+        # Year survives, but a real price level in the same sentence is still cut.
+        text = "2024年跌破3912"
+        result, hits = _redact_price_levels(text)
+        assert "2024年" in result
+        assert "3912" not in result
+        assert hits > 0
+
     def test_stop_loss(self):
         text = "止损设在82.5"
         result, hits = _redact_price_levels(text)
@@ -232,9 +260,12 @@ class TestOpenAIChatWithRetry:
         assert mock_client.chat.completions.create.call_count == 2
 
     @pytest.mark.asyncio
-    async def test_returns_none_on_double_failure(self):
+    async def test_raises_on_double_failure(self):
+        """Fail-closed (86a78e1): double timeout raises OpenAIUnavailableError,
+        not a silent None — callers must handle it."""
         import openai
-        from bot.rag import _openai_chat_with_retry
+        import pytest
+        from bot.rag import OpenAIUnavailableError, _openai_chat_with_retry
 
         mock_client = AsyncMock()
         mock_client.chat.completions.create.side_effect = [
@@ -242,11 +273,11 @@ class TestOpenAIChatWithRetry:
             openai.APITimeoutError(request=MagicMock()),
         ]
 
-        result = await _openai_chat_with_retry(
-            mock_client, model="gpt-4o-mini",
-            messages=[{"role": "user", "content": "hi"}],
-        )
-        assert result is None
+        with pytest.raises(OpenAIUnavailableError):
+            await _openai_chat_with_retry(
+                mock_client, model="gpt-4o-mini",
+                messages=[{"role": "user", "content": "hi"}],
+            )
 
     @pytest.mark.asyncio
     async def test_null_content_returns_empty_string(self):
@@ -295,7 +326,8 @@ class TestOpenAIRetrySlaRecording:
     @pytest.mark.asyncio
     async def test_double_failure_counts_as_one_error(self):
         import openai
-        from bot.rag import _openai_chat_with_retry
+        import pytest
+        from bot.rag import OpenAIUnavailableError, _openai_chat_with_retry
         from bot.reliability import openai_call_count, openai_error_rate, reset_openai_calls
 
         reset_openai_calls()
@@ -305,10 +337,228 @@ class TestOpenAIRetrySlaRecording:
             openai.APITimeoutError(request=MagicMock()),
         ]
 
-        result = await _openai_chat_with_retry(
-            mock_client, model="gpt-4o-mini",
-            messages=[{"role": "user", "content": "hi"}],
-        )
-        assert result is None
+        with pytest.raises(OpenAIUnavailableError):
+            await _openai_chat_with_retry(
+                mock_client, model="gpt-4o-mini",
+                messages=[{"role": "user", "content": "hi"}],
+            )
         assert openai_call_count() == 1
         assert openai_error_rate() == 1.0
+
+
+def _make_429_error():
+    """Build an openai.RateLimitError without a real HTTP response."""
+    import openai
+
+    resp = MagicMock()
+    resp.headers = {}
+    return openai.RateLimitError("rate limited", response=resp, body=None)
+
+
+def _make_auth_error():
+    import openai
+
+    resp = MagicMock()
+    resp.headers = {}
+    return openai.AuthenticationError("invalid key", response=resp, body=None)
+
+
+def _ok_chat_response(text="ok answer"):
+    mock_response = MagicMock()
+    mock_response.choices = [MagicMock()]
+    mock_response.choices[0].message.content = text
+    return mock_response
+
+
+class TestOpenAI429Retry:
+    """429 rate limits: backoff retry, then OpenAIUnavailableError; auth errors fail fast."""
+
+    @pytest.mark.asyncio
+    async def test_429_retry_then_success(self):
+        from bot.rag import _openai_chat_with_retry
+
+        mock_client = AsyncMock()
+        mock_client.chat.completions.create.side_effect = [
+            _make_429_error(),
+            _ok_chat_response("recovered"),
+        ]
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await _openai_chat_with_retry(
+                mock_client, model="gpt-4o-mini",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+        assert result == "recovered"
+        assert mock_client.chat.completions.create.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_429_exhausted_raises_unavailable(self):
+        from bot.rag import OpenAIUnavailableError, _openai_chat_with_retry
+
+        mock_client = AsyncMock()
+        mock_client.chat.completions.create.side_effect = _make_429_error()
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            with pytest.raises(OpenAIUnavailableError):
+                await _openai_chat_with_retry(
+                    mock_client, model="gpt-4o-mini",
+                    messages=[{"role": "user", "content": "hi"}],
+                )
+        # initial attempt + 3 backoff retries
+        assert mock_client.chat.completions.create.call_count == 4
+
+    @pytest.mark.asyncio
+    async def test_auth_error_raises_unavailable_immediately(self):
+        from bot.rag import OpenAIUnavailableError, _openai_chat_with_retry
+
+        mock_client = AsyncMock()
+        mock_client.chat.completions.create.side_effect = _make_auth_error()
+        with pytest.raises(OpenAIUnavailableError):
+            await _openai_chat_with_retry(
+                mock_client, model="gpt-4o-mini",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+        assert mock_client.chat.completions.create.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_embedding_429_retry_then_success(self):
+        from bot.rag import _embedding_with_retry
+
+        mock_client = AsyncMock()
+        mock_response = MagicMock()
+        mock_response.data = [MagicMock()]
+        mock_response.data[0].embedding = [0.1, 0.2]
+        mock_client.embeddings.create.side_effect = [
+            _make_429_error(),
+            mock_response,
+        ]
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await _embedding_with_retry(mock_client, "hello")
+        assert result == [0.1, 0.2]
+        assert mock_client.embeddings.create.call_count == 2
+
+
+class TestOpenAIDegrade:
+    """OpenAIUnavailableError must degrade to a user-facing message, never a silent drop."""
+
+    @pytest.mark.asyncio
+    async def test_generate_answer_degrades_to_no_answer(self):
+        from bot.config import get_locale
+        from bot.rag import OpenAIUnavailableError, generate_answer
+
+        mock_client = AsyncMock()
+        with patch(
+            "bot.rag._openai_chat_with_retry",
+            new=AsyncMock(side_effect=OpenAIUnavailableError("429")),
+        ):
+            answer, confidence = await generate_answer(
+                "test?", [], mock_client
+            )
+        assert answer == get_locale("no_answer")
+        assert confidence == 1
+
+    @pytest.mark.asyncio
+    async def test_run_rag_pipeline_degrades_on_embedding_failure(self):
+        from bot.config import get_locale
+        from bot.rag import OpenAIUnavailableError, run_rag_pipeline
+
+        mock_client = AsyncMock()
+        mock_collection = MagicMock()
+        with patch(
+            "bot.rag.retrieve_context",
+            new=AsyncMock(side_effect=OpenAIUnavailableError("quota")),
+        ):
+            answer, confidence, chunks = await run_rag_pipeline(
+                "test?", mock_collection, mock_client
+            )
+        assert answer == get_locale("no_answer")
+        assert confidence == 1
+        assert chunks == []
+
+
+class TestRelaxedOwnKnowledge:
+    """2026-09-28 user-approved rule: when the KB has no coverage,
+    - signal questions stay KB-only (fallback -> owner review),
+    - general questions may be answered from the model's own knowledge
+      with a disclaimer (confidence capped at 6, always owner-reviewed).
+    """
+
+    @pytest.mark.asyncio
+    async def test_empty_context_signal_query_stays_fallback(self):
+        from bot.rag import run_rag_pipeline
+
+        mock_client = AsyncMock()
+        mock_collection = MagicMock()
+        with patch("bot.rag.retrieve_context", new=AsyncMock(return_value=[])):
+            answer, confidence, chunks = await run_rag_pipeline(
+                "MU现在有买信号吗？", mock_collection, mock_client
+            )
+        assert chunks == []
+        assert confidence == 1
+        assert "不太确定" in answer  # fallback, not an own-knowledge analysis
+
+    @pytest.mark.asyncio
+    async def test_empty_context_general_query_uses_own_knowledge(self):
+        from bot.rag import OWN_KNOWLEDGE_DISCLAIMER, run_rag_pipeline
+
+        mock_client = AsyncMock()
+        mock_collection = MagicMock()
+        fake_llm = "MU是美光科技，存储芯片龙头。\nCONFIDENCE: 5"
+        with (
+            patch("bot.rag.retrieve_context", new=AsyncMock(return_value=[])),
+            patch("bot.rag._openai_chat_with_retry", new=AsyncMock(return_value=fake_llm)),
+        ):
+            answer, confidence, chunks = await run_rag_pipeline(
+                "分析一下MU", mock_collection, mock_client
+            )
+        assert chunks == []
+        assert "美光" in answer
+        assert "不太确定" not in answer
+        assert OWN_KNOWLEDGE_DISCLAIMER in answer  # code-enforced disclaimer
+        assert confidence == 5
+
+    @pytest.mark.asyncio
+    async def test_relaxed_prompt_does_not_leak_into_normal_generation(self):
+        """Normal (KB-backed) generation must not get the relaxed section."""
+        from bot.rag import RELAXED_KNOWLEDGE_PROMPT, generate_answer
+
+        captured = {}
+
+        async def fake_chat(client, model, messages):
+            captured["system"] = messages[0]["content"]
+            return "答案\nCONFIDENCE: 8"
+
+        mock_client = AsyncMock()
+        with patch("bot.rag._openai_chat_with_retry", new=fake_chat):
+            answer, _ = await generate_answer(
+                "分析一下MU", [{"text": "x", "distance": 0.3}], mock_client
+            )
+        assert RELAXED_KNOWLEDGE_PROMPT not in captured["system"]
+        assert answer == "答案"
+
+    @pytest.mark.asyncio
+    async def test_relaxed_answer_routes_to_owner_review(self):
+        """Own-knowledge answers (context_count=0) must go to owner review,
+        never auto-reply — this is the guard against hallucination."""
+        from bot.confidence import route_answer
+
+        routing = route_answer(
+            "MU是美光科技……以上分析基于公开信息，仅供参考，不构成投资建议。",
+            5,
+            context_count=0,
+            best_distance=1.0,
+            question="分析一下MU",
+        )
+        assert routing["action"] == "forward_to_owner"
+
+    def test_signal_fallback_routes_to_owner_review(self):
+        """Signal question with no KB coverage: fallback still goes to the
+        owner for approval (signal branch fires before the fallback branch)."""
+        from bot.confidence import route_answer
+
+        routing = route_answer(
+            "这个我不太确定，等频道主来回答",
+            1,
+            context_count=0,
+            best_distance=1.0,
+            question="MU现在有买信号吗？",
+        )
+        assert routing["action"] == "forward_to_owner"

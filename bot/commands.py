@@ -38,6 +38,7 @@ Provides:
 - /list_ban_words  — Show all banned words
 """
 
+import asyncio
 import io
 import logging
 from datetime import datetime, timedelta, timezone
@@ -50,6 +51,7 @@ from discord.ext import commands
 from bot.config import (
     EXCLUDED_CHANNEL_IDS,
     KEYWORD_ALERT_ENABLED,
+    LLM_MODEL,
     OWNER_USER_ID,
     PROMO_CHANNEL_IDS,
     PROMO_ENABLED,
@@ -138,7 +140,7 @@ class PromotionCommands(commands.Cog):
     @app_commands.command(name="invite", description="生成你的专属邀请链接（邀请好友加入社群）")
     async def invite_cmd(self, interaction: discord.Interaction) -> None:
         from bot.acquisition import invite_count_for
-        from bot.config import INVITE_REWARD_THRESHOLD, INVITE_TRACKING_ENABLED
+        from bot.config import INVITE_ETF_MIN_COUNT, INVITE_TOPN_COUNT, INVITE_TRACKING_ENABLED
 
         if not INVITE_TRACKING_ENABLED:
             await interaction.response.send_message("邀请功能未开启。", ephemeral=True)
@@ -170,13 +172,117 @@ class PromotionCommands(commands.Cog):
             return
 
         count = invite_count_for(interaction.user.id)
-        extra = ""
-        if INVITE_REWARD_THRESHOLD > 0:
-            extra = f"\n你已成功邀请 **{count}** 人（满 {INVITE_REWARD_THRESHOLD} 人可获奖励身份组）。"
+        extra = (
+            f"\n你已成功邀请 **{count}** 人。"
+            f"\n🎁 成功邀请 **{INVITE_ETF_MIN_COUNT}** 人即得 **ETF 版会员 1 个月**（自动发放）；"
+            f"月度邀请 Top{INVITE_TOPN_COUNT} 另得 full 版会员 1 个月。"
+        )
         await interaction.followup.send(
             f"你的专属邀请链接：\n{invite.url}{extra}",
             ephemeral=True,
         )
+
+    # ── /invite_leaderboard ────────────────────────────────────────────────
+
+    @app_commands.command(name="invite_leaderboard", description="邀请排行榜（近30天）")
+    async def invite_leaderboard_cmd(self, interaction: discord.Interaction) -> None:
+        from bot.acquisition import invite_rank_for, monthly_top_inviters
+        from bot.config import INVITE_TOPN_COUNT, INVITE_TRACKING_ENABLED
+
+        if not INVITE_TRACKING_ENABLED:
+            await interaction.response.send_message("邀请功能未开启。", ephemeral=True)
+            return
+        top = monthly_top_inviters(10)
+        if not top:
+            await interaction.response.send_message(
+                "近 30 天还没有邀请记录，快用 `/invite` 生成你的专属链接吧！",
+                ephemeral=True,
+            )
+            return
+        medals = ["🥇", "🥈", "🥉"]
+        lines = []
+        for i, (uid, count) in enumerate(top, 1):
+            medal = medals[i - 1] if i <= 3 else f"{i}."
+            lines.append(f"{medal} <@{uid}> — {count} 人")
+        rank, my_count = invite_rank_for(interaction.user.id)
+        if rank:
+            lines.append(f"\n你的排名：第 **{rank}** 名（{my_count} 人）")
+        else:
+            lines.append("\n你近 30 天暂未上榜，继续加油！")
+        embed = discord.Embed(
+            title="🏆 邀请排行榜（近 30 天）",
+            description="\n".join(lines),
+            color=discord.Color.gold(),
+        )
+        embed.set_footer(text=f"月度 Top{INVITE_TOPN_COUNT} 可获得 full 版会员 1 个月")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    # ── /my_invites ────────────────────────────────────────────────────────
+
+    @app_commands.command(name="my_invites", description="我的邀请数据与奖励进度")
+    async def my_invites_cmd(self, interaction: discord.Interaction) -> None:
+        from bot.acquisition import (
+            ambassador_progress,
+            invite_count_for,
+            invite_rank_for,
+            next_ambassador_tier_gap,
+            verified_invite_count,
+        )
+        from bot.config import INVITE_ETF_MIN_COUNT, INVITE_ETF_REWARD_ROLE_ID, INVITE_TRACKING_ENABLED
+        from bot.timed_roles import has_active_grant
+
+        if not INVITE_TRACKING_ENABLED:
+            await interaction.response.send_message("邀请功能未开启。", ephemeral=True)
+            return
+        # 核验在群人数要逐个查成员（缓存未命中时走 API），可能超过 3 秒：
+        # 先 defer 占住交互，再用 followup 回复，避免 10062 Unknown interaction。
+        await interaction.response.defer(ephemeral=True)
+        count = invite_count_for(interaction.user.id)
+        rank, recent = invite_rank_for(interaction.user.id)
+        grant = has_active_grant(interaction.user.id, INVITE_ETF_REWARD_ROLE_ID)
+        if grant:
+            reward_line = f"🎁 ETF 版会员奖励生效中（{str(grant.get('expires_at', ''))[:10]} 到期）"
+        elif count < INVITE_ETF_MIN_COUNT:
+            reward_line = f"距 ETF 版会员奖励（1 个月）还差 **{INVITE_ETF_MIN_COUNT - count}** 人"
+        else:
+            reward_line = f"✅ 已达成邀请条件（累计 {count} 人），奖励按规则发放中"
+        rank_line = f"近 30 天排名：第 **{rank}** 名（{recent} 人）" if rank else "近 30 天暂未上榜"
+        # 推广大使进度（核验后人数：已退群的不计入）
+        try:
+            verified = await verified_invite_count(interaction.guild, interaction.user.id) \
+                if interaction.guild else count
+        except Exception:
+            verified = count
+        amb_lines: list[str] = []
+        for prog in ambassador_progress(interaction.user.id, verified):
+            if prog["last_granted_at"]:
+                taken = f"上次领取 {prog['last_granted_at'][:10]}"
+            else:
+                taken = "尚未领取"
+            shown = max(0, prog["marginal"])
+            flag = "✅" if prog["due_now"] else "·"
+            amb_lines.append(
+                f"{flag} {prog['invites']}人 → {prog['role_label']}{prog['days']}天"
+                f"：进度 {shown}/{prog['invites']}（{taken}）"
+            )
+        gap = next_ambassador_tier_gap(interaction.user.id, verified)
+        if gap and gap[1] > 0:
+            amb_lines.append(f"距离下一档（{gap[0]}人）还差 **{gap[1]}** 人")
+        elif gap and gap[1] == 0:
+            amb_lines.append("🎊 已达成最高档！")
+        amb_block = "\n".join(amb_lines) if amb_lines else "推广大使奖励未配置。"
+        embed = discord.Embed(
+            title="📨 我的邀请",
+            description=(
+                f"累计成功邀请：**{count}** 人（核验在群：**{verified}** 人）\n"
+                f"{rank_line}\n"
+                f"{reward_line}\n\n"
+                f"🏆 **推广大使**\n{amb_block}\n\n"
+                "用 `/invite` 获取你的专属邀请链接。"
+            ),
+            color=discord.Color.blue(),
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     # ── /schedule_promo ──────────────────────────────────────────────────────
 
@@ -184,6 +290,7 @@ class PromotionCommands(commands.Cog):
         name="schedule_promo",
         description="[Owner] 排程促销帖（到时间自动发送）",
     )
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         title="促销标题",
         description="促销详细描述",
@@ -234,7 +341,7 @@ class PromotionCommands(commands.Cog):
 
         repeat_mode = repeat.value if repeat else "none"
 
-        promo = add_promo(
+        promo = await add_promo(
             title=title,
             description=description,
             scheduled_at=scheduled_at,
@@ -263,6 +370,7 @@ class PromotionCommands(commands.Cog):
         name="list_promos",
         description="[Owner] 列出所有排程的促销",
     )
+    @app_commands.default_permissions(administrator=True)
     async def list_promos_cmd(self, interaction: discord.Interaction) -> None:
         if not _is_owner(interaction):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
@@ -291,6 +399,7 @@ class PromotionCommands(commands.Cog):
         name="cancel_promo",
         description="[Owner] 取消一个排程的促销",
     )
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(promo_id="促销 ID")
     async def cancel_promo_cmd(
         self,
@@ -301,7 +410,7 @@ class PromotionCommands(commands.Cog):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
             return
 
-        if cancel_promo(promo_id):
+        if await cancel_promo(promo_id):
             await interaction.response.send_message(
                 f"✅ 促销 `{promo_id}` 已取消。", ephemeral=True,
             )
@@ -316,6 +425,7 @@ class PromotionCommands(commands.Cog):
         name="post_promo",
         description="[Owner] 立即发送促销帖（不排程）",
     )
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         title="促销标题",
         description="促销详细描述",
@@ -424,6 +534,7 @@ class PromotionCommands(commands.Cog):
         name="dm_role",
         description="[Owner] 向自愿通知身份组发送促销私信（不发频道）",
     )
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         role="白名单里的通知身份组",
         title="促销标题",
@@ -491,6 +602,7 @@ class PromotionCommands(commands.Cog):
         name="promo_notify_panel",
         description="[Owner] 在频道发布活动私信订阅面板",
     )
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(channel="发送到的频道（可选，默认当前频道）")
     async def promo_notify_panel_cmd(
         self,
@@ -594,6 +706,7 @@ class PromotionCommands(commands.Cog):
         name="schedule_trial",
         description="[Owner] 排程免费信号回顾帖",
     )
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         title="标题（如：今日免费信号回顾）",
         content="回顾内容",
@@ -631,7 +744,7 @@ class PromotionCommands(commands.Cog):
 
         repeat_mode = repeat.value if repeat else "none"
 
-        promo = add_promo(
+        promo = await add_promo(
             title=title,
             description=content,
             scheduled_at=scheduled_at,
@@ -656,6 +769,7 @@ class PromotionCommands(commands.Cog):
         name="schedule_lesson",
         description="[Owner] 排程教学内容推送（支持重复）",
     )
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         title="教学标题",
         content="教学内容",
@@ -693,7 +807,7 @@ class PromotionCommands(commands.Cog):
 
         repeat_mode = repeat.value if repeat else "none"
 
-        lesson = add_lesson(
+        lesson = await add_lesson(
             title=title,
             content=content,
             scheduled_at=scheduled_at,
@@ -719,6 +833,7 @@ class PromotionCommands(commands.Cog):
         name="list_lessons",
         description="[Owner] 列出所有排程的教学帖",
     )
+    @app_commands.default_permissions(administrator=True)
     async def list_lessons_cmd(self, interaction: discord.Interaction) -> None:
         if not _is_owner(interaction):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
@@ -749,6 +864,7 @@ class PromotionCommands(commands.Cog):
         name="cancel_lesson",
         description="[Owner] 取消一个排程的教学帖",
     )
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(lesson_id="教学帖 ID")
     async def cancel_lesson_cmd(
         self,
@@ -759,7 +875,7 @@ class PromotionCommands(commands.Cog):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
             return
 
-        if cancel_lesson(lesson_id):
+        if await cancel_lesson(lesson_id):
             await interaction.response.send_message(
                 f"✅ 教学帖 `{lesson_id}` 已取消。", ephemeral=True,
             )
@@ -824,6 +940,7 @@ class BotCommands(commands.Cog):
 
     @app_commands.command(name="ask", description="向AI助手提问（使用RAG知识库）")
     @app_commands.describe(question="你的问题")
+    @app_commands.checks.cooldown(1, 30.0)  # per-user 30s — mirrors USER_COOLDOWN_SECONDS
     async def ask_cmd(self, interaction: discord.Interaction, question: str) -> None:
         if EXCLUDED_CHANNEL_IDS and interaction.channel_id in EXCLUDED_CHANNEL_IDS:
             await interaction.response.send_message(
@@ -836,11 +953,27 @@ class BotCommands(commands.Cog):
             )
             return
 
+        # Rate limiting: /ask shares the same token buckets as the message
+        # channel (bot/listener.py).  Previously /ask had zero protection and
+        # could burn OpenAI budget without limit.
+        listener = self.bot.get_cog("MessageListener")
+        if listener is not None and hasattr(listener, "_try_consume_rate_limit"):
+            if not listener._try_consume_rate_limit(interaction.user.id):
+                await interaction.response.send_message(
+                    "问得太快了，请稍后再试。", ephemeral=True,
+                )
+                return
+
         await interaction.response.defer()  # may take a few seconds
+
+        import time as _time
 
         from bot.confidence import route_answer
         from bot.rag import run_rag_pipeline
+        from bot.safety import apply_safety_routing
+        from bot.stats import bot_stats
 
+        _start = _time.time()
         answer, confidence, context_chunks = await run_rag_pipeline(
             question=question,
             collection=self.collection,
@@ -859,7 +992,29 @@ class BotCommands(commands.Cog):
             question=question,
         )
 
-        if routing["action"] == "auto_reply":
+        # Same safety waterline as the message channel: guardrails +
+        # clarification follow-up (previously /ask skipped both).
+        apply_safety_routing(question, routing, confidence, interaction.channel_id)
+
+        _elapsed_ms = int((_time.time() - _start) * 1000)
+        bot_stats.record_query(
+            question=question[:200],
+            channel_id=interaction.channel_id,
+            confidence=confidence,
+            action=routing["action"],
+            latency_ms=_elapsed_ms,
+        )
+
+        if routing["action"] == "skip":
+            # 2026-11-04 user rule: don't post the "不太确定" fallback
+            # publicly.  /ask is an explicit invocation, so the asker still
+            # gets a private (ephemeral) note — nothing goes to the channel
+            # and nothing is forwarded to the owner.
+            await interaction.followup.send(
+                "这个问题我暂时没有足够把握，就先不作答了。",
+                ephemeral=True,
+            )
+        elif routing["action"] == "auto_reply":
             embed = discord.Embed(
                 description=routing["answer"][:4096],
                 color=discord.Color.green() if confidence >= 7 else discord.Color.orange(),
@@ -890,9 +1045,29 @@ class BotCommands(commands.Cog):
             except Exception as exc:
                 logger.warning("Failed to forward /ask query for review: %s", exc)
 
+    @ask_cmd.error
+    async def ask_cmd_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError
+    ) -> None:
+        """User-facing error handler for /ask (Simplified Chinese prompts)."""
+        if isinstance(error, app_commands.CommandOnCooldown):
+            retry = int(error.retry_after) + 1
+            msg = f"问得太快了，请 {retry} 秒后再试。"
+            logger.debug("/ask cooldown hit by user %d", interaction.user.id)
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send(msg, ephemeral=True)
+                else:
+                    await interaction.response.send_message(msg, ephemeral=True)
+            except Exception:
+                pass
+            return
+        logger.warning("/ask error: %s", error)
+
     # ── /status ──────────────────────────────────────────────────────────
 
     @app_commands.command(name="status", description="[开发] 查看机器人状态")
+    @app_commands.default_permissions(administrator=True)
     async def status_cmd(self, interaction: discord.Interaction) -> None:
         if not _is_owner(interaction):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
@@ -923,6 +1098,7 @@ class BotCommands(commands.Cog):
     # ── /stats ───────────────────────────────────────────────────────────
 
     @app_commands.command(name="stats", description="[开发] 查看查询统计")
+    @app_commands.default_permissions(administrator=True)
     async def stats_cmd(self, interaction: discord.Interaction) -> None:
         if not _is_owner(interaction):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
@@ -953,6 +1129,7 @@ class BotCommands(commands.Cog):
     # ── /funnel ──────────────────────────────────────────────────────────
 
     @app_commands.command(name="funnel", description="[Owner] 查看获客转化漏斗")
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(days="统计天数（默认7）")
     async def funnel_cmd(self, interaction: discord.Interaction, days: int = 7) -> None:
         if not _is_owner(interaction):
@@ -991,6 +1168,7 @@ class BotCommands(commands.Cog):
     # ── /search_kb ────────────────────────────────────────────────────────
 
     @app_commands.command(name="search_kb", description="[Owner] 搜索知识库文档")
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(query="搜索关键词", top_k="返回数量 (1-10, 默认5)")
     async def search_kb_cmd(
         self,
@@ -1071,6 +1249,7 @@ class BotCommands(commands.Cog):
         name="generate_faq",
         description="[Owner] 根据高频问题自动生成FAQ",
     )
+    @app_commands.default_permissions(administrator=True)
     async def generate_faq_cmd(self, interaction: discord.Interaction) -> None:
         if not _is_owner(interaction):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
@@ -1105,6 +1284,7 @@ class BotCommands(commands.Cog):
         name="schedule_reminder",
         description="[Owner] 排程提醒消息（如市场开盘提醒）",
     )
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         title="提醒标题",
         message="提醒内容",
@@ -1157,6 +1337,7 @@ class BotCommands(commands.Cog):
     # ── /list_reminders ──────────────────────────────────────────────────
 
     @app_commands.command(name="list_reminders", description="[Owner] 列出所有排程的提醒")
+    @app_commands.default_permissions(administrator=True)
     async def list_reminders_cmd(self, interaction: discord.Interaction) -> None:
         if not _is_owner(interaction):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
@@ -1175,6 +1356,7 @@ class BotCommands(commands.Cog):
     # ── /cancel_reminder ─────────────────────────────────────────────────
 
     @app_commands.command(name="cancel_reminder", description="[Owner] 取消一个排程的提醒")
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(reminder_id="提醒 ID")
     async def cancel_reminder_cmd(self, interaction: discord.Interaction, reminder_id: str) -> None:
         if not _is_owner(interaction):
@@ -1189,6 +1371,7 @@ class BotCommands(commands.Cog):
     # ── /add_alert ───────────────────────────────────────────────────────
 
     @app_commands.command(name="add_alert", description="[Owner] 添加关键词监控（出现时DM通知）")
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(keyword="要监控的关键词")
     async def add_alert_cmd(self, interaction: discord.Interaction, keyword: str) -> None:
         if not _is_owner(interaction):
@@ -1203,6 +1386,7 @@ class BotCommands(commands.Cog):
     # ── /remove_alert ────────────────────────────────────────────────────
 
     @app_commands.command(name="remove_alert", description="[Owner] 移除关键词监控")
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(keyword="要移除的关键词")
     async def remove_alert_cmd(self, interaction: discord.Interaction, keyword: str) -> None:
         if not _is_owner(interaction):
@@ -1217,6 +1401,7 @@ class BotCommands(commands.Cog):
     # ── /list_alerts ─────────────────────────────────────────────────────
 
     @app_commands.command(name="list_alerts", description="[Owner] 列出所有监控关键词")
+    @app_commands.default_permissions(administrator=True)
     async def list_alerts_cmd(self, interaction: discord.Interaction) -> None:
         if not _is_owner(interaction):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
@@ -1234,6 +1419,7 @@ class BotCommands(commands.Cog):
     # ── /kb_report ───────────────────────────────────────────────────────
 
     @app_commands.command(name="kb_report", description="[Owner] 知识库质量报告")
+    @app_commands.default_permissions(administrator=True)
     async def kb_report_cmd(self, interaction: discord.Interaction) -> None:
         if not _is_owner(interaction):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
@@ -1276,6 +1462,7 @@ class BotCommands(commands.Cog):
     # ── /kb_snapshots ────────────────────────────────────────────────────
 
     @app_commands.command(name="kb_snapshots", description="[Owner] 查看知识库快照")
+    @app_commands.default_permissions(administrator=True)
     async def kb_snapshots_cmd(self, interaction: discord.Interaction) -> None:
         if not _is_owner(interaction):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
@@ -1289,12 +1476,72 @@ class BotCommands(commands.Cog):
         for s in snapshots[:10]:
             from datetime import datetime as _dt
             ts = _dt.fromtimestamp(s["timestamp"]).strftime("%Y-%m-%d %H:%M")
-            lines.append(f"`{s['id']}` — {ts} — {s['doc_count']} docs — {s.get('description', '')[:50]}")
+            size = s.get("size_bytes")
+            size_str = f" — {size / (1024 * 1024):.1f} MB" if size else ""
+            lines.append(f"`{s['id']}` — {ts} — {s['doc_count']} docs{size_str} — {s.get('description', '')[:50]}")
         await interaction.response.send_message("**知识库快照：**\n" + "\n".join(lines), ephemeral=True)
+
+    # ── /kb_snapshot ─────────────────────────────────────────────────────
+
+    @app_commands.command(name="kb_snapshot", description="[Owner] 立即创建知识库快照")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.describe(description="快照描述（可选）")
+    async def kb_snapshot_cmd(self, interaction: discord.Interaction, description: str = "") -> None:
+        if not _is_owner(interaction):
+            await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            doc_count = await self.collection.count()
+        except Exception:
+            doc_count = -1
+        from bot.kb_versioning import create_snapshot
+        try:
+            snap = await asyncio.to_thread(create_snapshot, doc_count, description)
+        except FileNotFoundError as exc:
+            await interaction.followup.send(f"❌ 快照失败：{exc}", ephemeral=True)
+            return
+        except Exception as exc:
+            await interaction.followup.send(f"❌ 快照失败：{exc}", ephemeral=True)
+            return
+        size_mb = snap["size_bytes"] / (1024 * 1024)
+        await interaction.followup.send(
+            f"✅ 快照已创建：`{snap['id']}`\n"
+            f"📚 文档数：{doc_count}\n"
+            f"💾 大小：{size_mb:.1f} MB",
+            ephemeral=True,
+        )
+
+    # ── /kb_rollback ─────────────────────────────────────────────────────
+
+    @app_commands.command(name="kb_rollback", description="[Owner] 回滚知识库到指定快照")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.describe(snapshot_id="快照 ID（用 /kb_snapshots 查看）")
+    async def kb_rollback_cmd(self, interaction: discord.Interaction, snapshot_id: str) -> None:
+        if not _is_owner(interaction):
+            await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        from bot.kb_versioning import rollback_snapshot
+        try:
+            backup = await asyncio.to_thread(rollback_snapshot, snapshot_id)
+        except (KeyError, FileNotFoundError, RuntimeError) as exc:
+            await interaction.followup.send(f"❌ 回滚失败：{exc}", ephemeral=True)
+            return
+        except Exception as exc:
+            await interaction.followup.send(f"❌ 回滚失败：{exc}", ephemeral=True)
+            return
+        backup_line = f"\n🛟 回滚前状态已备份为 `{backup['id']}`（可再次回滚撤销）" if backup else ""
+        await interaction.followup.send(
+            f"✅ 知识库已回滚到快照 `{snapshot_id}`。{backup_line}\n"
+            "⚠️ 建议重启 bot 以确保内存中的集合与磁盘一致。",
+            ephemeral=True,
+        )
 
     # ── /leaderboard ─────────────────────────────────────────────────────
 
     @app_commands.command(name="leaderboard", description="[Owner] 查看活跃度排行榜")
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(days="统计天数 (默认30)")
     async def leaderboard_cmd(self, interaction: discord.Interaction, days: int = 30) -> None:
         if not _is_owner(interaction):
@@ -1324,6 +1571,7 @@ class BotCommands(commands.Cog):
     # ── /ab_results ──────────────────────────────────────────────────────
 
     @app_commands.command(name="ab_results", description="[Owner] 查看A/B测试结果")
+    @app_commands.default_permissions(administrator=True)
     async def ab_results_cmd(self, interaction: discord.Interaction) -> None:
         if not _is_owner(interaction):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
@@ -1348,6 +1596,7 @@ class BotCommands(commands.Cog):
     # ── /export_conversations ────────────────────────────────────────────
 
     @app_commands.command(name="export_conversations", description="[Owner] 导出对话记录")
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         format="导出格式",
         days="导出天数 (默认30)",
@@ -1386,6 +1635,7 @@ class BotCommands(commands.Cog):
     # ── /pin_summary ─────────────────────────────────────────────────────
 
     @app_commands.command(name="pin_summary", description="[Owner] 总结最近的讨论并钉到频道")
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(count="要总结的消息数量 (默认20)")
     async def pin_summary_cmd(self, interaction: discord.Interaction, count: int = 20) -> None:
         if not _is_owner(interaction):
@@ -1406,16 +1656,20 @@ class BotCommands(commands.Cog):
             author = str(msg.author.display_name)
             text_parts.append(f"{author}: {msg.content[:300]}")
         conversation_text = "\n".join(text_parts)
-        from bot.rag import _openai_chat_with_retry
-        summary = await _openai_chat_with_retry(
-            self.openai_client,
-            model="gpt-4o-mini",
-            messages=[
-                {"role": "system", "content": "你是一个社群讨论摘要助手。请用简洁的中文总结以下讨论的要点，列出关键观点。不超过500字。"},
-                {"role": "user", "content": f"请总结以下讨论：\n\n{conversation_text}"},
-            ],
-            max_tokens=600,
-        )
+        from bot.rag import OpenAIUnavailableError, _openai_chat_with_retry
+        try:
+            summary = await _openai_chat_with_retry(
+                self.openai_client,
+                model=LLM_MODEL,
+                messages=[
+                    {"role": "system", "content": "你是一个社群讨论摘要助手。请用简洁的中文总结以下讨论的要点，列出关键观点。不超过500字。"},
+                    {"role": "user", "content": f"请总结以下讨论：\n\n{conversation_text}"},
+                ],
+                max_tokens=600,
+            )
+        except OpenAIUnavailableError:
+            # Fail-closed: treat like a failed generation, not a crash.
+            summary = None
         if not summary:
             await interaction.followup.send("摘要生成失败。", ephemeral=True)
             return
@@ -1438,6 +1692,7 @@ class BotCommands(commands.Cog):
         name="views",
         description="[Owner] 总结我最近的观点看法并发送到本频道",
     )
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(hours="回溯小时数（1–168，默认 24）")
     async def views_cmd(
         self,
@@ -1530,6 +1785,7 @@ class BotCommands(commands.Cog):
     # ── /satisfaction ────────────────────────────────────────────────────
 
     @app_commands.command(name="satisfaction", description="[Owner] 查看用户满意度统计")
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(days="统计天数 (默认30)")
     async def satisfaction_cmd(self, interaction: discord.Interaction, days: int = 30) -> None:
         if not _is_owner(interaction):
@@ -1556,6 +1812,7 @@ class BotCommands(commands.Cog):
     # ── /add_ban_word ─────────────────────────────────────────────────────
 
     @app_commands.command(name="add_ban_word", description="[Owner] 添加禁止词到自动审核列表")
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(word="要禁止的词语或短语")
     async def add_ban_word_cmd(self, interaction: discord.Interaction, word: str) -> None:
         if not _is_owner(interaction):
@@ -1572,6 +1829,7 @@ class BotCommands(commands.Cog):
     # ── /remove_ban_word ──────────────────────────────────────────────────
 
     @app_commands.command(name="remove_ban_word", description="[Owner] 从自动审核列表移除禁止词")
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(word="要移除的禁止词")
     async def remove_ban_word_cmd(self, interaction: discord.Interaction, word: str) -> None:
         if not _is_owner(interaction):
@@ -1587,6 +1845,7 @@ class BotCommands(commands.Cog):
     # ── /list_ban_words ───────────────────────────────────────────────────
 
     @app_commands.command(name="list_ban_words", description="[Owner] 查看所有禁止词")
+    @app_commands.default_permissions(administrator=True)
     async def list_ban_words_cmd(self, interaction: discord.Interaction) -> None:
         if not _is_owner(interaction):
             await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)

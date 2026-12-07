@@ -74,6 +74,7 @@ from bot.promo_config import (
 from bot.auto_mod import _DISCORD_INVITE, _EXTERNAL_PLATFORM_LINKS, _SPAM_KEYWORDS
 from bot.rag import analyze_image, format_citations, retrieve_context, run_rag_pipeline
 from bot.review import notify_owner_auto_reply, send_for_review
+from bot.owner_alerts import note_discord_error
 from bot.stats import bot_stats
 from bot.voice import get_voice_attachment, transcribe_voice_attachment
 
@@ -191,7 +192,17 @@ class MessageListener(commands.Cog):
         r"感恩|辛苦了|辛苦啦|太感谢|太感謝|非常感谢|非常感謝|"
         r"谢谢大佬|謝謝大佬|感谢分享|感謝分享|谢谢老师|謝謝老師|"
         r"学到了|學到了|受教了|收到|明白了|懂了|了解了|好的谢谢|好的謝謝|"
-        r"谢谢回复|謝謝回覆|感谢回复|感謝回覆|👍|🙏|❤️|💯)[\s!！。.~～]*$",
+        r"谢谢回复|謝謝回覆|感谢回复|感謝回覆|"
+        r"没事儿|沒事兒|没事了|沒事了|👍|🙏|❤️|💯)[\s!！。.~～]*$",
+        re.IGNORECASE,
+    )
+
+    # Explicit "don't answer me" / conversation-closing markers. A message that
+    # says this must never trigger a reply, even when it @mentions the bot or
+    # uses the reply-to-bot follow-up path.
+    _NO_REPLY_PATTERNS = re.compile(
+        r"(不用回答|不用回|不要回|别回|别回答|"
+        r"没事了|沒事了|没事儿了|沒事兒了|不用了)",
         re.IGNORECASE,
     )
 
@@ -214,7 +225,10 @@ class MessageListener(commands.Cog):
         r"有没有|有沒有|什么|什麼|啥|"
         r"哪个|哪個|哪些|哪里|哪裡|哪儿|哪兒|哪天|哪种|哪種|"
         r"多少|多久|多长|多長|多远|多遠|多高|多低|多大|多深|"
-        r"几点|幾點|几个|幾個|几时|幾時|"
+        r"几点|幾點|"
+        r"几个(?!月|天|年|時|时|分|秒|周|歲|岁|點|点|號|号|日|小时|小時)|"
+        r"幾個(?!月|天|年|時|时|分|秒|周|歲|岁|點|点|號|号|日|小时|小時)|"
+        r"几时|幾時|"
         r"请问|請問|请教|請教|求助|求教|教教|想问|想問|想请教|想請教|"
         r"问一下|問一下|问下|問下|问个|問個|咨询|諮詢|"
         r"求分析|求看|帮看|幫看|帮分析|幫分析|帮我看|幫我看|"
@@ -222,6 +236,39 @@ class MessageListener(commands.Cog):
         r"吗|嗎)",
         re.IGNORECASE,
     )
+
+    # Non-question idioms that happen to contain question substrings.
+    # They are stripped before _QUESTION_PATTERNS is applied so casual
+    # chatter is not mistaken for a question (2026-11-01, LynnZ false
+    # triggers in the ETF channel):
+    #   "还有和ai没什么关系🤣" — the 什么 in 没什么 is a negation idiom
+    #       ("nothing to do with"), not the question word "what".
+    #   "朋友们 有没有种要发财的感觉 LOL …" — rhetorical 有没有…感觉
+    #       addressed to fellow members, not a question to the bot.
+    # Negative lookbehind: "有没有什么…" is a genuine question (the
+    # 有没有 question frame + 什么) and must NOT be stripped — only a
+    # standalone 没什么/没有什么 ("nothing / not much") is an idiom.
+    _NEGATION_IDIOM_RE = re.compile(
+        r"(?<!有)(沒有什麼|没有什么|沒什麼|没什么|沒有啥|没有啥|沒啥|没啥)"
+    )
+    _RHETORICAL_FEELING_RE = re.compile(
+        r"(有没有|有沒有)(种|種|一种|一種|一股)?[^，。！!？?、\n]{0,16}(感觉|感覺)"
+    )
+
+    @staticmethod
+    def _question_gate_text(text: str) -> str:
+        """Return *text* with non-question idioms removed for gating.
+
+        Only the idiom itself is removed — any other genuine question
+        marker in the message (吗 / 请问 / a second clause …) still counts.
+        The rhetorical 有没有…感觉 pattern is stripped only when the
+        message carries no explicit ?/？: an explicit question mark
+        always stays a question.
+        """
+        cleaned = MessageListener._NEGATION_IDIOM_RE.sub("", text)
+        if "?" not in text and "？" not in text:
+            cleaned = MessageListener._RHETORICAL_FEELING_RE.sub("", cleaned)
+        return cleaned
 
     @staticmethod
     def _is_thread(channel: discord.abc.Messageable) -> bool:
@@ -314,6 +361,10 @@ class MessageListener(commands.Cog):
         # Images / voice notes are almost always analysis or question requests
         if has_image or has_voice:
             return True
+        text = (message.content or "").strip()
+        # Explicit "don't answer" beats @mention / reply fast paths
+        if text and self._NO_REPLY_PATTERNS.search(text):
+            return False
         # Explicit @mention of the bot user
         bot_user = self.bot.user
         if bot_user is not None and bot_user in message.mentions:
@@ -329,16 +380,45 @@ class MessageListener(commands.Cog):
             return True
         if RESPOND_MODE == "mention_only":
             return False
-        # Question / help-request heuristic
-        text = (message.content or "").strip()
-        if text and self._QUESTION_PATTERNS.search(text):
+        # Question / help-request heuristic (on idiom-stripped text, so
+        # chatter like "没什么关系" / "有没有种…感觉" doesn't false-trigger)
+        if text and self._QUESTION_PATTERNS.search(self._question_gate_text(text)):
             return True
         return False
 
     def _is_rate_limited(self, user_id: int) -> bool:
+        """Pure check: True if a request from ``user_id`` would be rate limited.
+
+        Does NOT consume any tokens and does not create bucket entries —
+        use :meth:`_record_reply` to consume, or :meth:`_try_consume_rate_limit`
+        for an atomic check-and-consume.  Refill math mirrors the original
+        pre-atomic implementation so burst behavior is unchanged.
+        """
         now = time.time()
 
         # Per-user token bucket (1 token per USER_COOLDOWN_SECONDS, burst=1)
+        user_bucket = self._user_cooldowns.get(user_id)
+        if user_bucket is not None:
+            elapsed = now - user_bucket[1]
+            user_tokens = min(1.0, user_bucket[0] + elapsed / USER_COOLDOWN_SECONDS)
+            if user_tokens < 1.0:
+                return True
+
+        # Global token bucket (GLOBAL_MAX_PER_MINUTE tokens per minute)
+        elapsed_global = now - self._global_last_refill
+        global_tokens = min(
+            float(GLOBAL_MAX_PER_MINUTE),
+            self._global_tokens + elapsed_global * (GLOBAL_MAX_PER_MINUTE / 60.0),
+        )
+        return global_tokens < 1.0
+
+    def _record_reply(self, user_id: int) -> None:
+        """Consume one token from the per-user and global buckets.
+
+        Refills both buckets based on elapsed time first, then deducts.
+        """
+        now = time.time()
+
         user_bucket = self._user_cooldowns.get(user_id)
         if user_bucket is None:
             # (tokens, last_refill_time)
@@ -346,36 +426,64 @@ class MessageListener(commands.Cog):
             user_bucket = self._user_cooldowns[user_id]
         else:
             elapsed = now - user_bucket[1]
-            refill = elapsed / USER_COOLDOWN_SECONDS
-            user_bucket[0] = min(1.0, user_bucket[0] + refill)
+            user_bucket[0] = min(1.0, user_bucket[0] + elapsed / USER_COOLDOWN_SECONDS)
             user_bucket[1] = now
+        user_bucket[0] = max(0.0, user_bucket[0] - 1.0)
 
-        if user_bucket[0] < 1.0:
-            logger.info("跳过: 用户速率限制 (user=%d, %.1f s until token)", user_id,
-                         (1.0 - user_bucket[0]) * USER_COOLDOWN_SECONDS)
-            return True
-
-        # Global token bucket (GLOBAL_MAX_PER_MINUTE tokens, refill rate = GLOBAL_MAX_PER_MINUTE/60 per sec)
         elapsed_global = now - self._global_last_refill
-        refill_rate = GLOBAL_MAX_PER_MINUTE / 60.0
         self._global_tokens = min(
             float(GLOBAL_MAX_PER_MINUTE),
-            self._global_tokens + elapsed_global * refill_rate,
+            self._global_tokens + elapsed_global * (GLOBAL_MAX_PER_MINUTE / 60.0),
         )
         self._global_last_refill = now
+        self._global_tokens = max(0.0, self._global_tokens - 1.0)
 
-        if self._global_tokens < 1.0:
-            logger.info("跳过: 全局速率限制 (tokens=%.2f)", self._global_tokens)
-            return True
+    def _try_consume_rate_limit(self, user_id: int) -> bool:
+        """Check-and-consume rate limit atomically.
 
-        return False
+        Returns True if the request is allowed (one token was consumed from
+        both the per-user and global buckets), False if rate limited.
 
-    def _record_reply(self, user_id: int) -> None:
-        # Consume one token from each bucket
+        SECURITY: tokens are consumed HERE, at check time.  Previously the
+        check (_is_rate_limited) and the consumption (_record_reply, called
+        after the whole RAG pipeline finished) were separated by seconds of
+        OpenAI calls, so N rapid messages all saw full buckets and all
+        triggered expensive pipeline runs.
+
+        The check and the consume run back-to-back with no ``await`` in
+        between, so no other coroutine can interleave — this is atomic with
+        respect to the asyncio event loop.
+        """
+        if self._is_rate_limited(user_id):
+            logger.info("跳过: 速率限制 (user=%d)", user_id)
+            return False
+        self._record_reply(user_id)
+        return True
+
+    def _refund_rate_limit(self, user_id: int) -> None:
+        """Return one token to the per-user and global buckets (capped at max).
+
+        Called when a message consumed a token at enqueue time but the
+        pipeline bailed out early (e.g. voice transcription failed, empty
+        text) before doing any expensive work — the user should not lose
+        their cooldown slot for a request that never ran.
+        """
+        now = time.time()
+
         user_bucket = self._user_cooldowns.get(user_id)
         if user_bucket is not None:
-            user_bucket[0] = max(0.0, user_bucket[0] - 1.0)
-        self._global_tokens = max(0.0, self._global_tokens - 1.0)
+            elapsed = now - user_bucket[1]
+            user_bucket[0] = min(
+                1.0, user_bucket[0] + elapsed / USER_COOLDOWN_SECONDS + 1.0
+            )
+            user_bucket[1] = now
+
+        elapsed_global = now - self._global_last_refill
+        self._global_tokens = min(
+            float(GLOBAL_MAX_PER_MINUTE),
+            self._global_tokens + elapsed_global * (GLOBAL_MAX_PER_MINUTE / 60.0) + 1.0,
+        )
+        self._global_last_refill = now
 
     # ── Conversation memory ──────────────────────────────────────────────────
 
@@ -573,7 +681,8 @@ class MessageListener(commands.Cog):
             return
         # VIP role bypass for rate limiting
         is_vip = self._is_vip(message.author)
-        if not is_vip and self._is_rate_limited(message.author.id):
+        if not is_vip and not self._try_consume_rate_limit(message.author.id):
+            bot_stats.record_rate_limited()
             return
         await self._queue.put(message)
 
@@ -690,7 +799,7 @@ class MessageListener(commands.Cog):
             return True
         if RESPOND_MODE == "mention_only":
             return False
-        return bool(self._QUESTION_PATTERNS.search(text))
+        return bool(self._QUESTION_PATTERNS.search(self._question_gate_text(text)))
 
     async def _transcribe_voice_attachment(
         self,
@@ -1045,6 +1154,8 @@ class MessageListener(commands.Cog):
         # Resolve text (Whisper-transcribe Discord voice notes when present)
         user_text, voice_status = await self._resolve_user_text(message)
         if voice_status == "silent":
+            # Token was pre-consumed at enqueue time; nothing ran — refund it.
+            self._refund_rate_limit(message.author.id)
             return
         if voice_status:
             try:
@@ -1055,9 +1166,12 @@ class MessageListener(commands.Cog):
                 )
             except Exception:
                 pass
+            # Transcription failed before any expensive work — refund the token.
+            self._refund_rate_limit(message.author.id)
             return
         if not user_text and not self._get_image_urls(message):
             logger.info("跳过: 无文字且无图片 (id=%s)", message.id)
+            self._refund_rate_limit(message.author.id)
             return
 
         # Auto language detection — append reply language instruction
@@ -1141,37 +1255,17 @@ class MessageListener(commands.Cog):
             is_image=bool(image_urls),
         )
 
-        # Safety guardrails: high-risk content can be forced to owner review.
-        if is_feature_enabled_for_channel(
-            FEATURE_SAFETY_GUARDRAILS,
-            FEATURE_SAFETY_GUARDRAILS_CANARY_CHANNEL_IDS,
+        # Safety guardrails + clarification: shared waterline with /ask
+        # (bot/safety.py) — high-risk content is forced to owner review and
+        # low-confidence auto-replies get a clarification follow-up.
+        from bot.safety import apply_safety_routing
+        apply_safety_routing(
+            user_text,
+            routing,
+            confidence,
             message.channel.id,
-        ):
-            from bot.guardrails import detect_high_risk_signals
-            risk_hits = detect_high_risk_signals(user_text, routing["answer"])
-            if risk_hits and routing["action"] == "auto_reply":
-                if GUARDRAIL_MODE == "disclaimer":
-                    routing["answer"] = f"{routing['answer']}\n\n{GUARDRAIL_DISCLAIMER}"
-                    routing["reason"] += " + guardrail disclaimer"
-                else:
-                    routing["action"] = "forward_to_owner"
-                    routing["reason"] = "high-risk signal detected by guardrails"
-
-        # Clarification follow-up: ask one clarifying question for low-confidence
-        # auto replies instead of sending an ambiguous answer directly.
-        if (
-            routing["action"] == "auto_reply"
-            and not image_urls
-            and is_feature_enabled_for_channel(
-                FEATURE_CLARIFICATION_FOLLOWUP,
-                FEATURE_CLARIFICATION_CANARY_CHANNEL_IDS,
-                message.channel.id,
-            )
-        ):
-            from bot.clarification import build_clarification_reply, needs_clarification
-            if needs_clarification(confidence, CLARIFICATION_CONFIDENCE_MAX):
-                routing["answer"] = build_clarification_reply(user_text)
-                routing["reason"] += " + clarification follow-up"
+            image_urls=image_urls,
+        )
 
         elapsed_ms = int((time.time() - start) * 1000)
         # Hang / reconnect can leave a request running for hours; don't persist
@@ -1205,6 +1299,17 @@ class MessageListener(commands.Cog):
             "best_distance": round(best_distance, 4),
             "response_time_ms": elapsed_ms,
         }))
+
+        if routing["action"] == "skip":
+            # 2026-11-04 user rule: when the bot isn't sure, don't answer
+            # at all — no "这个我不太确定，等频道主来回答" in the channel,
+            # no owner notification, just log and move on.
+            logger.info(
+                "跳过: 不确定回答，不发群 (question=%r, reason=%s)",
+                (user_text or "")[:80],
+                routing["reason"],
+            )
+            return
 
         if routing["action"] == "auto_reply":
             reply_text = routing["answer"]
@@ -1247,16 +1352,17 @@ class MessageListener(commands.Cog):
                                     allowed_mentions=discord.AllowedMentions.none())
             except (discord.NotFound, discord.HTTPException) as reply_err:
                 # Original message was deleted or invalid reference
+                note_discord_error(reply_err)
                 logger.warning("Reply to message %s failed (%s), sending to channel instead",
                                message.id, reply_err)
                 try:
                     await message.channel.send(reply_text,
                                               allowed_mentions=discord.AllowedMentions.none())
-                except Exception:
+                except Exception as send_err:
+                    note_discord_error(send_err)
                     logger.error("Failed to send reply to channel %s", message.channel.id)
             # Record bot's answer in conversation memory
             self._add_to_memory(message.channel.id, "bot", reply_text)
-            self._record_reply(message.author.id)
             # Notify the owner that the bot auto-replied (fire-and-forget DM)
             asyncio.create_task(
                 notify_owner_auto_reply(
@@ -1345,7 +1451,6 @@ class MessageListener(commands.Cog):
 
         record_funnel("intent_hits")
         record_funnel("cta_posts")
-        self._record_reply(message.author.id)
         asyncio.create_task(notify_owner_intent(self.bot, message, phrases))
         if isinstance(message.author, discord.Member):
             asyncio.create_task(assign_lead_role(message.author))

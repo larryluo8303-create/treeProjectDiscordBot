@@ -150,7 +150,7 @@ async def classify_message(content: str) -> str:
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": content[:500]},  # cap at 500 chars
             ],
-            max_tokens=5,
+            max_completion_tokens=5,
             temperature=0.0,
         )
         raw = (response.choices[0].message.content or "").strip().lower()

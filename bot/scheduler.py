@@ -27,6 +27,11 @@ from bot.config import (
     SIGNAL_PRODUCT_NAME,
     SIGNAL_PRODUCT_URL,
 )
+from bot.owner_alerts import (
+    evaluate_and_alert as evaluate_owner_alerts,
+    note_discord_error,
+    record_scheduler_subtask_failure,
+)
 from bot.reliability import evaluate_and_alert, mark_scheduler_tick
 from bot.stats import bot_stats
 from bot.utils import atomic_json_write, data_path, resolve_channel
@@ -38,6 +43,36 @@ LESSONS_FILE = data_path(os.getenv("LESSONS_FILE", "data/lessons.json"))
 _FAQ_PUSH_STATE_FILE = data_path("data/faq_push_state.json")
 
 _ET = ZoneInfo("America/New_York")
+
+
+def _ensure_aware(dt: datetime) -> datetime:
+    """Normalize a datetime to tz-aware for storage.
+
+    Naive datetimes are assumed to be in ET (America/New_York), the timezone
+    the scheduler reasons in.  Mixing naive and aware datetimes used to raise
+    ``TypeError: can't compare offset-naive and offset-aware datetimes`` and
+    kill the scheduler loop.
+    """
+    if dt.tzinfo is None:
+        logger.warning("Naive datetime %s assumed to be ET", dt.isoformat())
+        return dt.replace(tzinfo=_ET)
+    return dt
+
+
+def _parse_stored_dt(value: str | None) -> datetime | None:
+    """Parse an ISO datetime string from storage, tolerating naive values.
+
+    Returns None for missing values.  Naive strings (written by older code)
+    are treated as ET with a warning — never raises, never kills the loop.
+    """
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        logger.warning("Unparseable stored datetime %r — treating as missing", value)
+        return None
+    return _ensure_aware(dt)
 
 
 # ── JSON persistence helpers ─────────────────────────────────────────────────
@@ -54,7 +89,13 @@ def _save_json(path: str, data: list[dict]) -> None:
     atomic_json_write(path, data, ensure_ascii=False, indent=2)
 
 
-# ── Promo CRUD ───────────────────────────────────────────────────────────────
+# ── Promo CRUD ──────────────────────────────────────────────────────────────
+
+# Guards the promos.json read-modify-write cycle: _process_promos holds this
+# across its load → send → save, so a management command writing mid-cycle
+# can't have its update overwritten by a stale snapshot.
+_promos_lock = asyncio.Lock()
+_lessons_lock = asyncio.Lock()
 
 # Repeat interval mapping shared by promos and lessons
 _REPEAT_INTERVALS: dict[str, timedelta] = {
@@ -67,8 +108,12 @@ _REPEAT_INTERVALS: dict[str, timedelta] = {
 REPEAT_CHOICES = ["none", "hourly", "daily", "weekly", "monthly"]
 
 
-def _is_repeat_due(now: datetime, scheduled: datetime, last_posted: str | None, repeat: str) -> bool:
+def _is_repeat_due(now: datetime, scheduled: datetime, last_posted: datetime | None, repeat: str) -> bool:
     """Check whether a repeating item is due.
+
+    ``last_posted`` is an aware datetime (or None); callers must parse stored
+    strings with :func:`_parse_stored_dt` first — never ``fromisoformat``
+    inline, so naive legacy data can't raise TypeError here.
 
     For hourly: simple interval check (now - last_posted >= 1h).
     For daily/weekly/monthly: anchor to the original *hour:minute* in ET
@@ -78,7 +123,7 @@ def _is_repeat_due(now: datetime, scheduled: datetime, last_posted: str | None, 
         # Never posted before — due as soon as now >= scheduled
         return now >= scheduled
 
-    last_dt = datetime.fromisoformat(last_posted)
+    last_dt = last_posted
 
     if repeat == "hourly":
         return now - last_dt >= timedelta(hours=1)
@@ -108,7 +153,7 @@ def _is_repeat_due(now: datetime, scheduled: datetime, last_posted: str | None, 
     return now - last_dt >= interval
 
 
-def add_promo(
+async def add_promo(
     title: str,
     description: str,
     scheduled_at: datetime,
@@ -120,26 +165,27 @@ def add_promo(
     dm_role_id: int | None = None,
 ) -> dict:
     """Add a new scheduled promotion and persist to disk."""
-    promos = _load_json(PROMOS_FILE)
-    promo = {
-        "id": f"promo_{uuid.uuid4().hex[:8]}",
-        "type": promo_type,
-        "title": title,
-        "description": description,
-        "url": url,
-        "scheduled_at": scheduled_at.isoformat(),
-        "repeat": repeat,
-        "channel_ids": channel_ids,
-        "last_posted": None,
-        "cancelled": False,
-        "created_by": created_by,
-    }
-    if dm_role_id:
-        promo["dm_role_id"] = dm_role_id
-    promos.append(promo)
-    _save_json(PROMOS_FILE, promos)
-    logger.info("Scheduled promo %s at %s (repeat=%s)", promo["id"], promo["scheduled_at"], repeat)
-    return promo
+    async with _promos_lock:
+        promos = _load_json(PROMOS_FILE)
+        promo = {
+            "id": f"promo_{uuid.uuid4().hex[:8]}",
+            "type": promo_type,
+            "title": title,
+            "description": description,
+            "url": url,
+            "scheduled_at": _ensure_aware(scheduled_at).isoformat(),
+            "repeat": repeat,
+            "channel_ids": channel_ids,
+            "last_posted": None,
+            "cancelled": False,
+            "created_by": created_by,
+        }
+        if dm_role_id:
+            promo["dm_role_id"] = dm_role_id
+        promos.append(promo)
+        _save_json(PROMOS_FILE, promos)
+        logger.info("Scheduled promo %s at %s (repeat=%s)", promo["id"], promo["scheduled_at"], repeat)
+        return promo
 
 
 def list_promos() -> list[dict]:
@@ -148,21 +194,22 @@ def list_promos() -> list[dict]:
     return [p for p in promos if not p.get("cancelled")]
 
 
-def cancel_promo(promo_id: str) -> bool:
+async def cancel_promo(promo_id: str) -> bool:
     """Cancel a pending promotion. Returns True if found and cancelled."""
-    promos = _load_json(PROMOS_FILE)
-    for p in promos:
-        if p["id"] == promo_id and not p.get("posted") and not p.get("cancelled"):
-            p["cancelled"] = True
-            _save_json(PROMOS_FILE, promos)
-            logger.info("Cancelled promo %s", promo_id)
-            return True
-    return False
+    async with _promos_lock:
+        promos = _load_json(PROMOS_FILE)
+        for p in promos:
+            if p["id"] == promo_id and not p.get("posted") and not p.get("cancelled"):
+                p["cancelled"] = True
+                _save_json(PROMOS_FILE, promos)
+                logger.info("Cancelled promo %s", promo_id)
+                return True
+        return False
 
 
 # ── Lesson CRUD ──────────────────────────────────────────────────────────────
 
-def add_lesson(
+async def add_lesson(
     title: str,
     content: str,
     scheduled_at: datetime,
@@ -171,23 +218,24 @@ def add_lesson(
     repeat: str = "none",
 ) -> dict:
     """Add a new scheduled lesson and persist to disk."""
-    lessons = _load_json(LESSONS_FILE)
-    lesson = {
-        "id": f"lesson_{uuid.uuid4().hex[:8]}",
-        "title": title,
-        "content": content,
-        "scheduled_at": scheduled_at.isoformat(),
-        "repeat": repeat,
-        "channel_ids": channel_ids,
-        "last_posted": None,
-        "cancelled": False,
-        "created_by": created_by,
-    }
-    lessons.append(lesson)
-    _save_json(LESSONS_FILE, lessons)
-    logger.info("Scheduled lesson %s at %s (repeat=%s)",
-                lesson["id"], lesson["scheduled_at"], repeat)
-    return lesson
+    async with _lessons_lock:
+        lessons = _load_json(LESSONS_FILE)
+        lesson = {
+            "id": f"lesson_{uuid.uuid4().hex[:8]}",
+            "title": title,
+            "content": content,
+            "scheduled_at": _ensure_aware(scheduled_at).isoformat(),
+            "repeat": repeat,
+            "channel_ids": channel_ids,
+            "last_posted": None,
+            "cancelled": False,
+            "created_by": created_by,
+        }
+        lessons.append(lesson)
+        _save_json(LESSONS_FILE, lessons)
+        logger.info("Scheduled lesson %s at %s (repeat=%s)",
+                    lesson["id"], lesson["scheduled_at"], repeat)
+        return lesson
 
 
 def list_lessons() -> list[dict]:
@@ -196,16 +244,17 @@ def list_lessons() -> list[dict]:
     return [ls for ls in lessons if not ls.get("cancelled")]
 
 
-def cancel_lesson(lesson_id: str) -> bool:
+async def cancel_lesson(lesson_id: str) -> bool:
     """Cancel a lesson. Returns True if found and cancelled."""
-    lessons = _load_json(LESSONS_FILE)
-    for ls in lessons:
-        if ls["id"] == lesson_id and not ls.get("cancelled"):
-            ls["cancelled"] = True
-            _save_json(LESSONS_FILE, lessons)
-            logger.info("Cancelled lesson %s", lesson_id)
-            return True
-    return False
+    async with _lessons_lock:
+        lessons = _load_json(LESSONS_FILE)
+        for ls in lessons:
+            if ls["id"] == lesson_id and not ls.get("cancelled"):
+                ls["cancelled"] = True
+                _save_json(LESSONS_FILE, lessons)
+                logger.info("Cancelled lesson %s", lesson_id)
+                return True
+        return False
 
 
 def sync_auto_push_channels() -> None:
@@ -257,6 +306,11 @@ def sync_auto_push_channels() -> None:
 
 # ── Scheduler Cog ────────────────────────────────────────────────────────────
 
+async def _async_tick(now_ts: float) -> None:
+    """Wrap the sync mark_scheduler_tick so it runs inside subtask isolation."""
+    mark_scheduler_tick(now_ts)
+
+
 class SchedulerCog(commands.Cog):
     """Background loop that checks for due promotions and lessons."""
 
@@ -288,21 +342,54 @@ class SchedulerCog(commands.Cog):
     @tasks.loop(seconds=60)
     async def _check_scheduled(self) -> None:
         now = datetime.now(timezone.utc)
-        mark_scheduler_tick(now.timestamp())
+        # SECURITY/stability: each subtask is isolated in its own try/except.
+        # Previously a single exception here killed the whole 60s loop
+        # permanently, silently stopping all scheduled processing.
+        # NOTE: mark_scheduler_tick() and sync_auto_push_channels() used to run
+        # outside this isolation — a failure in either one killed the loop too.
+        # They are now subtasks like everything else.
+        subtasks = [("scheduler_tick", _async_tick(now.timestamp()))]
         if PROMO_ENABLED:
-            sync_auto_push_channels()
-            await self._process_promos(now)
-            await self._process_lessons(now)
-        await self._process_reminders(now)
-        await self._process_faq_push(now)
-        await self._process_learning_gap_report(now)
-        await self._process_reviews(now)
+            subtasks.append(("auto_push_channels", asyncio.to_thread(sync_auto_push_channels)))
+            subtasks.append(("promos", self._process_promos(now)))
+            subtasks.append(("lessons", self._process_lessons(now)))
+        subtasks.append(("reminders", self._process_reminders(now)))
+        subtasks.append(("faq_push", self._process_faq_push(now)))
+        subtasks.append(("learning_gap_report", self._process_learning_gap_report(now)))
+        subtasks.append(("reviews", self._process_reviews(now)))
         if FEATURE_SLA_MONITORING:
-            await evaluate_and_alert(self.bot, bot_stats)
+            subtasks.append(("sla_monitoring", evaluate_and_alert(self.bot, bot_stats)))
+        # Owner observability: anomaly DM alerts + daily health digest.
+        # Both are owner-DM-only; they never post to guild channels.
+        subtasks.append(("owner_alerts", evaluate_owner_alerts(self.bot)))
+        subtasks.append(("health_digest", self._process_health_digest(now)))
+        for name, coro in subtasks:
+            try:
+                await coro
+            except Exception as exc:
+                logger.exception("Scheduler subtask %s failed; continuing with others", name)
+                # Feed the anomaly alerter (itself cooldown-bounded); a failure
+                # here must never break this isolation loop.
+                try:
+                    record_scheduler_subtask_failure(name, exc)
+                except Exception:
+                    pass
+
+    async def _process_health_digest(self, now: datetime) -> None:
+        """Daily owner health digest DM (owner-DM-only, never to channels)."""
+        from bot.health_digest import maybe_send_daily_digest
+        await maybe_send_daily_digest(self.bot, now)
 
     # ── Promos ───────────────────────────────────────────────────────────────
 
     async def _process_promos(self, now: datetime) -> None:
+        # Hold the lock across load → send → save so a concurrent add/cancel
+        # can't be overwritten by this tick's stale snapshot.
+        async with _promos_lock:
+            await self._process_promos_locked(now)
+
+    async def _process_promos_locked(self, now: datetime) -> None:
+        """Body of _process_promos; caller must hold _promos_lock."""
         promos = _load_json(PROMOS_FILE)
         changed = False
 
@@ -311,17 +398,20 @@ class SchedulerCog(commands.Cog):
                 continue
 
             # Auto-expire promos with an expires_at timestamp
-            expires_at = promo.get("expires_at")
+            expires_at = _parse_stored_dt(promo.get("expires_at"))
             if expires_at:
-                if now >= datetime.fromisoformat(expires_at):
+                if now >= expires_at:
                     promo["cancelled"] = True
                     changed = True
                     logger.info("Auto-expired promo %s", promo["id"])
                     continue
 
-            scheduled = datetime.fromisoformat(promo["scheduled_at"])
+            scheduled = _parse_stored_dt(promo.get("scheduled_at"))
+            if scheduled is None:
+                logger.warning("Promo %s has unparseable scheduled_at — skipping", promo.get("id"))
+                continue
             repeat = promo.get("repeat", "none")
-            last_posted = promo.get("last_posted")
+            last_posted = _parse_stored_dt(promo.get("last_posted"))
 
             # Determine if this promo is due
             if repeat == "none":
@@ -346,6 +436,7 @@ class SchedulerCog(commands.Cog):
                     await ch.send(content=mention or None, embed=embed)
                     sent += 1
                 except Exception as exc:
+                    note_discord_error(exc)
                     logger.warning("Failed to post promo %s to channel %d: %s",
                                    promo["id"], cid, exc)
 
@@ -355,11 +446,14 @@ class SchedulerCog(commands.Cog):
                     name=f"promo-dm-{promo.get('id', '')}",
                 )
 
-            promo["last_posted"] = now.isoformat()
-            if repeat == "none":
-                promo["posted"] = True
-            changed = True
-            logger.info("Posted promo %s to %d channel(s) (repeat=%s)", promo["id"], sent, repeat)
+            if sent > 0:
+                promo["last_posted"] = now.isoformat()
+                if repeat == "none":
+                    promo["posted"] = True
+                changed = True
+                logger.info("Posted promo %s to %d channel(s) (repeat=%s)", promo["id"], sent, repeat)
+            else:
+                logger.warning("Promo %s: sent to 0 channels — keeping due for retry", promo["id"])
 
         if changed:
             _save_json(PROMOS_FILE, promos)
@@ -429,6 +523,12 @@ class SchedulerCog(commands.Cog):
     # ── Lessons ──────────────────────────────────────────────────────────────
 
     async def _process_lessons(self, now: datetime) -> None:
+        # Hold the lock across load → send → save (see _process_promos).
+        async with _lessons_lock:
+            await self._process_lessons_locked(now)
+
+    async def _process_lessons_locked(self, now: datetime) -> None:
+        """Body of _process_lessons; caller must hold _lessons_lock."""
         lessons = _load_json(LESSONS_FILE)
         changed = False
 
@@ -436,9 +536,12 @@ class SchedulerCog(commands.Cog):
             if lesson.get("cancelled"):
                 continue
 
-            scheduled = datetime.fromisoformat(lesson["scheduled_at"])
+            scheduled = _parse_stored_dt(lesson.get("scheduled_at"))
+            if scheduled is None:
+                logger.warning("Lesson %s has unparseable scheduled_at — skipping", lesson.get("id"))
+                continue
             repeat = lesson.get("repeat", "none")
-            last_posted = lesson.get("last_posted")
+            last_posted = _parse_stored_dt(lesson.get("last_posted"))
 
             # Determine if this lesson is due
             if repeat == "none":
@@ -469,13 +572,18 @@ class SchedulerCog(commands.Cog):
                     await ch.send(embed=embed)
                     sent += 1
                 except Exception as exc:
+                    note_discord_error(exc)
                     logger.warning("Failed to post lesson %s to channel %d: %s",
                                    lesson["id"], cid, exc)
 
-            lesson["last_posted"] = now.isoformat()
-            changed = True
-            logger.info("Posted lesson %s to %d channel(s) (repeat=%s)",
-                        lesson["id"], sent, repeat)
+            if sent > 0:
+                lesson["last_posted"] = now.isoformat()
+                changed = True
+                logger.info("Posted lesson %s to %d channel(s) (repeat=%s)",
+                            lesson["id"], sent, repeat)
+            else:
+                logger.warning("Lesson %s: sent to 0 channels — keeping due for retry",
+                               lesson["id"])
 
         if changed:
             _save_json(LESSONS_FILE, lessons)
@@ -483,7 +591,7 @@ class SchedulerCog(commands.Cog):
     # ── Reminders ─────────────────────────────────────────────────────────────
 
     async def _process_reminders(self, now: datetime) -> None:
-        from bot.reminders import get_due_reminders
+        from bot.reminders import get_due_reminders, mark_reminder_posted
         due = get_due_reminders(now)
         for rem in due:
             embed = discord.Embed(
@@ -501,9 +609,15 @@ class SchedulerCog(commands.Cog):
                     await ch.send(embed=embed)
                     sent += 1
                 except Exception as exc:
+                    note_discord_error(exc)
                     logger.warning("Failed to post reminder %s to channel %d: %s",
                                    rem["id"], cid, exc)
-            logger.info("Posted reminder %s to %d channel(s)", rem["id"], sent)
+            if sent > 0:
+                mark_reminder_posted(rem["id"], now)
+                logger.info("Posted reminder %s to %d channel(s)", rem["id"], sent)
+            else:
+                logger.warning("Reminder %s: sent to 0 channels — keeping due for retry",
+                               rem["id"])
 
     # ── FAQ daily push ────────────────────────────────────────────────────
 
@@ -560,6 +674,7 @@ class SchedulerCog(commands.Cog):
                 await ch.send(embed=embed)
                 sent += 1
             except Exception as exc:
+                note_discord_error(exc)
                 logger.warning("FAQ push: failed to post to channel %d: %s", cid, exc)
         self._faq_last_pushed_date = today_str
         self._save_faq_push_state()

@@ -17,15 +17,17 @@ from bot.config import (
     FREE_TRIAL_URL,
     INTENT_LEAD_ROLE_ID,
     INTENT_NOTIFY_OWNER,
+    INVITE_ETF_REWARD_ROLE_ID,
+    INVITE_FULL_REWARD_ROLE_ID,
     INVITE_REWARD_ROLE_ID,
     INVITE_REWARD_THRESHOLD,
+    ONBOARD_DAY1_DELAY_SECONDS,
+    ONBOARD_DAY3_DELAY_SECONDS,
     OWNER_USER_ID,
     SIGNAL_PRODUCT_NAME,
     SIGNAL_PRODUCT_URL,
     VIP_ROLE_IDS,
     WELCOME_CTA_DELAY_SECONDS,
-    WELCOME_REMINDER_DELAY_SECONDS,
-    WELCOME_VALUE_DELAY_SECONDS,
 )
 from bot.utils import atomic_json_write, data_path, load_summaries
 
@@ -36,6 +38,7 @@ _ET = ZoneInfo("America/New_York")
 FUNNEL_FILE = data_path(os.getenv("FUNNEL_FILE", "data/funnel.json"))
 DRIP_FILE = data_path(os.getenv("WELCOME_DRIP_FILE", "data/welcome_drip.json"))
 INVITES_FILE = data_path(os.getenv("INVITES_FILE", "data/invites.json"))
+SETTLEMENT_FILE = data_path(os.getenv("INVITE_SETTLEMENT_FILE", "data/invite_settlement.json"))
 
 _PLACEHOLDER_HOSTS = ("your-product-url.com", "your-trial-url.com")
 
@@ -227,12 +230,16 @@ def _save_drip(jobs: list[dict]) -> None:
 
 
 def schedule_welcome_drip(user_id: int, guild_id: int) -> list[dict]:
-    """Enqueue value / CTA / reminder jobs relative to now. Returns created jobs."""
+    """Enqueue the onboarding drip relative to now.
+
+    Two steps: day-1 free trial signal, day-3 paid CTA.
+    (Legacy "value"/"reminder" steps from older versions are still handled
+    by send_drip_job for jobs already persisted.)
+    """
     now = datetime.now(timezone.utc)
     steps = [
-        ("value", WELCOME_VALUE_DELAY_SECONDS),
-        ("cta", WELCOME_CTA_DELAY_SECONDS),
-        ("reminder", WELCOME_REMINDER_DELAY_SECONDS),
+        ("trial_signal", ONBOARD_DAY1_DELAY_SECONDS),
+        ("cta", ONBOARD_DAY3_DELAY_SECONDS),
     ]
     jobs = _load_drip()
     created: list[dict] = []
@@ -331,7 +338,16 @@ async def send_drip_job(bot: discord.Client, job: dict) -> bool:
     step = job.get("step")
     view = build_cta_view()
     try:
-        if step == "value":
+        if step == "trial_signal":
+            title, body = latest_value_content()
+            embed = discord.Embed(
+                title=f"🎁 免费体验信号：{title}",
+                description=body,
+                color=discord.Color.green(),
+            )
+            embed.set_footer(text="这是新人专属的免费体验信号 · 完整实时信号请看会员频道")
+            await user.send(embed=embed, view=view)
+        elif step == "value":
             title, body = latest_value_content()
             embed = discord.Embed(title=title, description=body, color=discord.Color.blue())
             embed.set_footer(text="有问题随时在频道用 /ask 提问")
@@ -490,3 +506,231 @@ def load_invite_code_snapshot() -> dict[str, dict]:
 
 def should_grant_invite_reward(count: int) -> bool:
     return INVITE_REWARD_THRESHOLD > 0 and count >= INVITE_REWARD_THRESHOLD and INVITE_REWARD_ROLE_ID > 0
+
+
+# ── Invite leaderboard + monthly settlement ────────────────────────────────
+
+
+def monthly_top_inviters(n: int) -> list[tuple[int, int]]:
+    """Top inviters over the trailing 30 days.
+
+    Returns [(inviter_id, count)] sorted by count desc, at most max(1, n).
+    """
+    data = _load_invites()
+    cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+    counts: dict[int, int] = {}
+    for attr in data.get("attributions", []):
+        try:
+            ts = datetime.fromisoformat(attr["ts"])
+        except (KeyError, ValueError):
+            continue
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if ts < cutoff:
+            continue
+        inviter_id = int(attr.get("inviter_id") or 0)
+        if not inviter_id:
+            continue
+        counts[inviter_id] = counts.get(inviter_id, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+    return ranked[:max(1, n)]
+
+
+def invite_rank_for(user_id: int) -> tuple[int, int]:
+    """(rank, count) for a user in the trailing-30d window; (0, 0) if unranked."""
+    ranked = monthly_top_inviters(10_000)
+    for i, (uid, count) in enumerate(ranked, 1):
+        if uid == user_id:
+            return i, count
+    return 0, 0
+
+
+def _load_settlement() -> dict:
+    try:
+        with open(SETTLEMENT_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data.setdefault("settled_months", [])
+            return data
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        pass
+    return {"settled_months": []}
+
+
+def _save_settlement(data: dict) -> None:
+    atomic_json_write(SETTLEMENT_FILE, data, ensure_ascii=False, indent=2)
+
+
+def is_month_settled(month_key: str) -> bool:
+    """month_key like '2026-09'."""
+    return month_key in _load_settlement().get("settled_months", [])
+
+
+def mark_month_settled(month_key: str) -> None:
+    data = _load_settlement()
+    if month_key not in data["settled_months"]:
+        data["settled_months"].append(month_key)
+        _save_settlement(data)
+
+
+# ── Ambassador tiered rewards ──────────────────────────────────────────────
+# 推广大使：按累计（核验后）邀请数发放阶梯奖励，每档独立记录上次发放时的
+# 邀请数；只有新增了至少一档阈值的人数、且距上次发放同档超过冷却期，才再发。
+
+_AMBASSADOR_ROLE_IDS = {
+    "etf": lambda: INVITE_ETF_REWARD_ROLE_ID,    # 懒人etf🌲
+    "full": lambda: INVITE_FULL_REWARD_ROLE_ID,  # 懒人🌴
+}
+_AMBASSADOR_ROLE_NAMES = {"etf": "懒人etf🌲", "full": "懒人🌴"}
+_AMBASSADOR_ROLE_LABELS = {"etf": "ETF 版会员", "full": "full 版会员"}
+
+
+def ambassador_role_id(tier: dict) -> int:
+    """Resolve a tier's role key ('etf'/'full') to the Discord role id."""
+    resolver = _AMBASSADOR_ROLE_IDS.get(str(tier.get("role")))
+    return int(resolver()) if resolver else 0
+
+
+def ambassador_tier_reason(tier: dict) -> str:
+    return f"ambassador_{int(tier['invites'])}"
+
+
+def ambassador_role_label(tier: dict) -> str:
+    """Display label for a tier's reward role, e.g. 'ETF 版会员'."""
+    return _AMBASSADOR_ROLE_LABELS.get(str(tier.get("role")), "")
+
+
+def ambassador_role_name(tier: dict) -> str:
+    """Discord role name for a tier's reward role, e.g. '懒人etf🌲'."""
+    return _AMBASSADOR_ROLE_NAMES.get(str(tier.get("role")), "")
+
+
+def _ambassador_tiers() -> list[dict]:
+    # Imported lazily so tests can patch bot.config.AMBASSADOR_TIERS and have
+    # the change take effect here.
+    from bot.config import AMBASSADOR_TIERS, AMBASSADOR_COOLDOWN_DAYS
+    return AMBASSADOR_TIERS, AMBASSADOR_COOLDOWN_DAYS
+
+
+def ambassador_due_tiers(
+    user_id: int,
+    verified_count: int,
+    now: datetime | None = None,
+) -> list[dict]:
+    """Tiers eligible for a grant right now.
+
+    A tier is due when the *marginal* invite count since that tier's last
+    grant reaches the tier threshold, and the per-tier cooldown has elapsed.
+    """
+    from bot.timed_roles import _parse_ts, last_grant
+
+    tiers, cooldown_days = _ambassador_tiers()
+    now = now or datetime.now(timezone.utc)
+    due: list[dict] = []
+    for tier in tiers:
+        role_id = ambassador_role_id(tier)
+        if not role_id:
+            continue
+        reason = ambassador_tier_reason(tier)
+        last = last_grant(int(user_id), role_id, reason=reason)
+        count_at_last = 0
+        if last:
+            granted_at = _parse_ts(last.get("granted_at"))
+            if granted_at and (now - granted_at).total_seconds() < cooldown_days * 86400:
+                continue  # 冷却期内：不重复发
+            count_at_last = int((last.get("meta") or {}).get("count_at_grant") or 0)
+        if verified_count - count_at_last >= int(tier["invites"]):
+            due.append(tier)
+    return due
+
+
+def ambassador_progress(user_id: int, verified_count: int) -> list[dict]:
+    """Per-tier progress for /my_invites display.
+
+    Each entry: tier dict fields + role_id, last_granted_at (ISO str or None),
+    count_at_last, marginal (verified - count_at_last), due_now (bool).
+    """
+    from bot.timed_roles import last_grant
+
+    tiers, _ = _ambassador_tiers()
+    due = ambassador_due_tiers(int(user_id), verified_count, None)
+    due_reasons = {ambassador_tier_reason(t) for t in due}
+    out: list[dict] = []
+    for tier in tiers:
+        role_id = ambassador_role_id(tier)
+        last = last_grant(int(user_id), role_id, reason=ambassador_tier_reason(tier))
+        count_at_last = int((last.get("meta") or {}).get("count_at_grant") or 0) if last else 0
+        marginal = verified_count - count_at_last
+        out.append({
+            "invites": int(tier["invites"]),
+            "days": int(tier["days"]),
+            "role": str(tier["role"]),
+            "role_id": role_id,
+            "role_name": _AMBASSADOR_ROLE_NAMES.get(str(tier["role"]), ""),
+            "role_label": _AMBASSADOR_ROLE_LABELS.get(str(tier["role"]), ""),
+            "last_granted_at": (last.get("granted_at") or "") if last else "",
+            "count_at_last": count_at_last,
+            "marginal": marginal,
+            "due_now": ambassador_tier_reason(tier) in due_reasons,
+        })
+    return out
+
+
+def next_ambassador_tier_gap(user_id: int, verified_count: int) -> tuple[int, int] | None:
+    """(threshold, missing) for the nearest tier the user can still work toward.
+
+    A tier granted within its cooldown window is skipped: right after claiming
+    the 10-person tier, "next tier" means the 30-person tier, not re-earning
+    the 10-person one from a reset 0. Tiers past cooldown keep their marginal
+    re-earn progress. Returns None when every tier was claimed and is still
+    in cooldown.
+    """
+    from bot.timed_roles import _parse_ts, last_grant
+
+    tiers, cooldown_days = _ambassador_tiers()
+    due_thresholds = {int(t["invites"]) for t in ambassador_due_tiers(user_id, verified_count)}
+    now = datetime.now(timezone.utc)
+    for tier in sorted(tiers, key=lambda t: int(t["invites"])):
+        threshold = int(tier["invites"])
+        last = last_grant(int(user_id), ambassador_role_id(tier), reason=ambassador_tier_reason(tier))
+        if last:
+            granted_at = _parse_ts(last.get("granted_at"))
+            if granted_at and (now - granted_at).total_seconds() < cooldown_days * 86400:
+                continue  # 冷却期内：已领取的档位不是"下一档"，看更高的档
+            count_at_last = int((last.get("meta") or {}).get("count_at_grant") or 0)
+        else:
+            count_at_last = 0
+        marginal = verified_count - count_at_last
+        if threshold in due_thresholds:
+            return threshold, 0
+        if marginal < threshold:
+            return threshold, threshold - marginal
+    return None
+
+
+async def verified_invite_count(guild: discord.Guild, inviter_id: int) -> int:
+    """防刷：只统计受邀人**仍在服务器内**的邀请数。
+
+    invites.json 的 counts 累计了所有 join 事件（含已退群的）；这里逐个
+    核验 joiner 是否仍是成员，已退群的不计入。
+    """
+    data = _load_invites()
+    n = 0
+    for attr in data.get("attributions", []):
+        try:
+            if int(attr.get("inviter_id") or 0) != int(inviter_id):
+                continue
+            joiner_id = int(attr.get("joiner_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not joiner_id:
+            continue
+        member = guild.get_member(joiner_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(joiner_id)
+            except Exception:
+                member = None
+        if member is not None:
+            n += 1
+    return n
