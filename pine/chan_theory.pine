@@ -15,7 +15,8 @@
 //
 //  买卖点：1买（趋势背驰）、盘背买、2买 / 类2买 / 小转大2买（第53课）、3买、2/3买；
 //    小字注明参考中枢、穿越、中枢扩张、大转折条件（第44课）、区间套（第27、61课）；
-//    每个买卖点画理论止损线，1买/1卖另画“回到最后中枢”目标线（第29课）。
+//    每个买卖点画理论止损线，1买/1卖另画“回到最后中枢”目标线（第29课）；
+//    延伸 ≥9 段的升级中枢，按线段大小的离开段 + 回调段判断“升级中枢3买/3卖”（第20、33课）。
 //  辅助：笔状态表（第91课）、均线吻（第11–15课）、缺口三分类（第77课）。
 //
 //  说明：笔、线段的最后一段尚未完成，会随走势延伸（缠论的“当下性”）；
@@ -200,6 +201,10 @@ type Level
     int       lastKind = 0       // 最近一次信号：1 趋势背驰，2 盘整背驰，0 其他
     Pt        lastP
     label     lastLb
+    int       uIdx = -1          // 升级中枢（≥9段）三买：正在跟踪的中枢序号
+    int       uState = 0         // 0 等待回调，1 已标记（回调进行中），2 结束
+    int       uT = -1            // 已标记的那次回调起点（离开段极值点）
+    label     uLb
 
 // ─────────────────────────────── 笔：包含 → 分型 → 笔 ───────────────────────────────
 // 新分型 → 更新笔端点（第77课划笔三步）
@@ -739,12 +744,77 @@ method evalSignals(Level L, array<Pt> z, int m) =>
             f_sig(L, P, txt, buy, col, notes, stop, target)
     L
 
+// 升级中枢的第三类买卖点（第20、33课）：中枢延伸到 9 段即升级为高一级中枢，
+// 它的三买要用高一级的次级别走势判断——离开段、回调段都至少三段（线段大小），回调不跌破 ZG，只认第一次回调。
+// 在线段被特征序列正式确认之前就给出提示；同一次回调继续创新低（仍在 ZG 之上）时，标记移到新低点。
+method upg3(Level L, array<Pt> z, int m) =>
+    int k = -1
+    int i = L.zss.size() - 1
+    while i >= 0 and k < 0
+        ZS u = L.zss.get(i)
+        if u.cnt >= 9 and u.done
+            k := i
+        i -= 1
+    if k >= 0
+        if k != L.uIdx
+            L.uIdx := k
+            L.uState := 0
+            L.uT := -1
+            L.uLb := na
+        ZS U = L.zss.get(k)
+        int e = U.i1 + 1                     // 升级中枢最后一段的终点 = 离开段起点
+        int idx = m + 1
+        if L.uState != 2 and idx > e
+            Pt P = z.get(idx)
+            bool up = not z.get(e).isTop     // 中枢结束于底 → 向上离开
+            float q = up ? 1.0 : -1.0        // q*价格 越大 = 离中枢越远
+            float edge = up ? U.zg : U.zd
+            // 离开后任何一次回抽回到中枢 → 中枢没有被破坏，不再找三买
+            bool back = false
+            for j = e + 1 to idx
+                Pt pj = z.get(j)
+                if pj.isTop != up and q * pj.p <= q * edge
+                    back := true
+            if back
+                L.uState := 2
+            else if P.isTop == up
+                // 离开方向上的新极值：已标记的那次回调结束，后面的回调不是第一次
+                if L.uState == 1 and q * P.p > q * z.get(L.uT).p
+                    L.uState := 2
+            else
+                int t = -1
+                for j = e + 1 to idx - 1
+                    Pt pj = z.get(j)
+                    if pj.isTop == up and (t < 0 or q * pj.p > q * z.get(t).p)
+                        t := j
+                // 离开段、回调段都要至少三段；P 必须是这次回调的最低点
+                if t >= 0 and q * z.get(t).p > q * edge and t - e >= 3 and idx - t >= 3
+                    bool lowest = true
+                    for j = t + 1 to idx - 1
+                        Pt pj = z.get(j)
+                        if pj.isTop != up and q * pj.p < q * P.p
+                            lowest := false
+                    if lowest
+                        if L.uState == 0
+                            string note = "\n参考 " + str.tostring(U.zd, format.mintick) + "–" + str.tostring(U.zg, format.mintick) + "（≥9段升级中枢）"
+                            f_sig(L, P, up ? "升级中枢3买" : "升级中枢3卖", up, up ? color.new(#00695c, 0) : color.new(#880e4f, 0), note, edge)
+                            L.uLb := L.showSig ? L.lastLb : na
+                            L.uState := 1
+                            L.uT := t
+                        else if L.uState == 1 and t == L.uT
+                            if not na(L.uLb)
+                                L.uLb.set_xy(P.b, P.p)   // 同一次回调创新低：标记移到新低点
+                        else if L.uState == 1
+                            L.uState := 2
+    L
+
 // f2：依次处理已完成的次级别走势（z 的最后一个点 lastIdx 必须已确认）
 method process(Level L, array<Pt> z, int lastIdx) =>
     while L.nextMove <= lastIdx - 1
         int m = L.nextMove
         L.evalSignals(z, m)
         L.updateZS(z, m)
+        L.upg3(z, m)
         L.nextMove += 1
     L
 

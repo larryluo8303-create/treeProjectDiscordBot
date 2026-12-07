@@ -182,3 +182,19 @@ def test_ma_kisses_and_gaps():
     g = chan.gaps(H, L, C, min_atr=0.0, wait=10)
     assert g[0].up and g[0].lo == 11 and g[0].hi == 12.5
     assert g[0].fill_bar == 4 and g[0].kind.startswith("平势")
+
+
+def test_upgraded_center_third_class():
+    seen = 0
+    for seed in range(1, 6):
+        h, l, c = chan.synthetic(6000, seed=seed)
+        r = chan.analyze(h, l, c)
+        for s in r.signals:
+            if s.kind.startswith("升级中枢3"):
+                seen += 1
+                zd, zg = (float(x) for x in s.note.split()[1].split("–"))
+                if s.kind.endswith("买"):
+                    assert s.price > zg and s.stop == pytest.approx(zg, abs=0.01)
+                else:
+                    assert s.price < zd and s.stop == pytest.approx(zd, abs=0.01)
+    assert seen

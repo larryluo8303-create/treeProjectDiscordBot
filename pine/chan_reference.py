@@ -331,6 +331,11 @@ class Level:
         self.s1_lei = False
         self.b0 = -1  # 小转大候选：创新低但本级别没有背驰的端点（第53课）
         self.s0 = -1
+        # 升级中枢（延伸 ≥9 段，第33课）的第三类买卖点：离开段、回调段都至少三段（线段大小）
+        self.u_idx = -1  # 正在跟踪的升级中枢序号
+        self.u_state = 0  # 0 等待回调，1 已标记（回调进行中），2 结束（已不是第一次回调或已跌回中枢）
+        self.u_t = -1  # 已标记的那次回调起点（离开段的极值点）
+        self.u_sig: Optional[Signal] = None
         self.signals: List[Signal] = []
 
     # —— f2：依次处理已完成的次级别走势 ——
@@ -339,7 +344,59 @@ class Level:
             m = self.next_move
             self._eval_signals(z, m)  # 用处理该走势之前的中枢状态判断
             self._update_zs(z, m)
+            self._upgraded_third(z, m)
             self.next_move += 1
+
+    def _upgraded_third(self, z: Sequence[Pt], m: int) -> None:
+        """升级中枢的第三类买卖点（第20、33课）。
+
+        中枢延伸到 9 段即升级为高一级中枢，它的三买要用高一级的次级别走势来判断：
+        离开段、回调段都至少三段（线段大小）；回调低点不跌破 ZG；只认离开后的第一次回调。
+        在线段被特征序列正式确认之前就给出提示；同一次回调继续创新低（仍在 ZG 之上）时，标记移到新低点。
+        """
+        k = next((i for i in range(len(self.zss) - 1, -1, -1) if self.zss[i].cnt >= 9 and self.zss[i].done), -1)
+        if k < 0:
+            return
+        if k != self.u_idx:
+            self.u_idx, self.u_state, self.u_t, self.u_sig = k, 0, -1, None
+        if self.u_state == 2:
+            return
+        U = self.zss[k]
+        e = U.i1 + 1  # 升级中枢最后一段的终点 = 离开段起点
+        idx = m + 1
+        P = z[idx]
+        if idx <= e:
+            return
+        up = not z[e].is_top  # 中枢结束于底 → 向上离开
+        q = 1.0 if up else -1.0  # q*价格 越大 = 离中枢越远
+        edge = U.zg if up else U.zd
+        # 离开后任何一次回抽回到中枢（跌破 ZG / 升破 ZD）→ 中枢没有被破坏，不再找三买
+        if any(q * z[j].p <= q * edge for j in range(e + 1, idx + 1) if z[j].is_top != up):
+            self.u_state = 2
+            return
+        if P.is_top == up:
+            # 离开方向上的新极值：已标记的那次回调结束，后面的回调不是第一次
+            if self.u_state == 1 and q * P.p > q * z[self.u_t].p:
+                self.u_state = 2
+            return
+        far = [j for j in range(e + 1, idx) if z[j].is_top == up]
+        if not far:
+            return
+        t = max(far, key=lambda j: q * z[j].p)  # 离开段的极值点
+        if q * z[t].p <= q * edge or t - e < 3 or idx - t < 3:
+            return  # 离开段、回调段都要至少三段
+        if any(q * z[j].p < q * P.p for j in range(t + 1, idx) if z[j].is_top != up):
+            return  # P 不是这次回调的最低点
+        if self.u_state == 0:
+            side = "买" if up else "卖"
+            note = f"参考 {U.zd:.2f}–{U.zg:.2f} (≥9段升级中枢)"
+            self.u_sig = Signal("升级中枢3" + side, self.tag, P.b, P.p, edge, note)
+            self.signals.append(self.u_sig)
+            self.u_state, self.u_t = 1, t
+        elif self.u_state == 1 and t == self.u_t and self.u_sig is not None:
+            self.u_sig.bar, self.u_sig.price = P.b, P.p  # 同一次回调创新低：标记移到新低点
+        elif self.u_state == 1:
+            self.u_state = 2
 
     def _update_zs(self, z: Sequence[Pt], m: int) -> None:
         lo = min(z[m].p, z[m + 1].p)
