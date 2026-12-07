@@ -39,6 +39,8 @@ from bot.webhook import WebhookServer
 from bot.weekly_summary import WeeklySummaryCog
 from bot.youtube_monitor import YouTubeMonitorCog
 from bot.acquisition_cog import AcquisitionCog
+from bot.watchlist import WatchlistCog
+from bot.gap_lessons import GapLessonCog
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +130,11 @@ async def main() -> None:
         except Exception as exc:
             logger.warning("Failed to sync slash commands: %s", exc)
 
+    # Persistent review buttons work across restarts (keyed by review item id)
+    from bot.review_actions import ReviewButton, configure as configure_review_actions
+    configure_review_actions(collection, openai_client)
+    bot.add_dynamic_items(ReviewButton)
+
     # Register cogs
     await bot.add_cog(MessageListener(bot, collection, openai_client))
     await bot.add_cog(PromotionCommands(bot))
@@ -143,6 +150,8 @@ async def main() -> None:
     await bot.add_cog(WeeklySummaryCog(bot, openai_client))
     await bot.add_cog(DailySummaryCog(bot, openai_client))
     await bot.add_cog(AutoModCog(bot))
+    await bot.add_cog(WatchlistCog(bot))
+    await bot.add_cog(GapLessonCog(bot, collection, openai_client))
 
     # ── Webhook server (optional) ────────────────────────────────────────
     webhook_server = None

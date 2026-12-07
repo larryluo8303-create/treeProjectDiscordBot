@@ -11,3 +11,7 @@ dist/
 build/
 .pytest_cache/
 *.log
+eval/reports/
+data/watchlist.json
+data/gap_lessons.json
+data/review_digest_state.json

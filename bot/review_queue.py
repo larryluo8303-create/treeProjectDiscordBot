@@ -32,10 +32,15 @@ class ReviewItem:
     confidence: int
     context_snippets: list[dict]
     created_at: float
-    status: str = "pending"  # pending | approved | edited | rejected | expired
+    status: str = "pending"  # pending | approved | edited | rejected | expired | auto_posted
     final_answer: str = ""
     reviewed_at: float = 0.0
     jump_url: str = ""
+    reason: str = ""  # why the question was routed to review
+    # Fallback taken when the owner did not review in time: "" | "auto_posted" | "holding".
+    # "holding" items stay pending so the owner can still answer later.
+    fallback: str = ""
+    fallback_at: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -82,6 +87,7 @@ class ReviewQueue:
         confidence: int,
         context_snippets: list[dict] | None = None,
         jump_url: str = "",
+        reason: str = "",
     ) -> ReviewItem:
         """Add a new item to the review queue."""
         item = ReviewItem(
@@ -97,6 +103,7 @@ class ReviewQueue:
             context_snippets=context_snippets[:3] if context_snippets else [],
             created_at=time.time(),
             jump_url=jump_url,
+            reason=reason[:200],
         )
         self._items[item.id] = item
         self._save()
@@ -147,6 +154,67 @@ class ReviewQueue:
             self._save()
             return item
         return None
+
+    def reopen(self, item_id: str) -> ReviewItem | None:
+        """Put an item back to pending (e.g. posting the approved answer failed)."""
+        item = self._items.get(item_id)
+        if item and item.status in ("approved", "edited"):
+            item.status = "pending"
+            item.final_answer = ""
+            item.reviewed_at = 0.0
+            self._save()
+            return item
+        return None
+
+    def undo_fallback(self, item_id: str) -> ReviewItem | None:
+        """Revert a fallback whose Discord post failed, so it is retried."""
+        item = self._items.get(item_id)
+        if not item or not item.fallback:
+            return None
+        if item.fallback == "auto_posted" and item.status == "auto_posted":
+            item.status = "pending"
+            item.final_answer = ""
+            item.reviewed_at = 0.0
+        item.fallback = ""
+        item.fallback_at = 0.0
+        self._save()
+        return item
+
+    def get_by_message_id(self, message_id: int) -> ReviewItem | None:
+        """Return the newest item for a Discord message, any status."""
+        matches = [i for i in self._items.values() if i.message_id == message_id]
+        return max(matches, key=lambda i: i.created_at) if matches else None
+
+    def due_for_fallback(self, min_age_seconds: float, now: float | None = None) -> list[ReviewItem]:
+        """Pending items older than *min_age_seconds* that have had no fallback yet."""
+        now = now if now is not None else time.time()
+        return sorted(
+            (
+                i for i in self._items.values()
+                if i.status == "pending"
+                and not i.fallback
+                and now - i.created_at >= min_age_seconds
+            ),
+            key=lambda i: i.created_at,
+        )
+
+    def mark_fallback(self, item_id: str, kind: str, final_answer: str = "") -> ReviewItem | None:
+        """Record the fallback taken for a pending item.
+
+        ``auto_posted`` resolves the item; ``holding`` keeps it pending.
+        """
+        item = self._items.get(item_id)
+        if not item or item.status != "pending" or item.fallback:
+            return None
+        now = time.time()
+        item.fallback = kind
+        item.fallback_at = now
+        if kind == "auto_posted":
+            item.status = "auto_posted"
+            item.final_answer = final_answer
+            item.reviewed_at = now
+        self._save()
+        return item
 
     def resolve_by_message_id(
         self,
