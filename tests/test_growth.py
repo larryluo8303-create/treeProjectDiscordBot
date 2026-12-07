@@ -410,6 +410,24 @@ class TestMissedJoinBackfill:
             await cog._backfill_missed_joins("resumed")
             assert grant_mock.await_count == 1
 
+    async def test_first_sweep_runs_right_after_machine_boot(self, tmp_path):
+        # time.monotonic() counts from boot: a bot started 5s after boot must
+        # still run its first sweep, and the cooldown must apply after it.
+        missed = self._recent_member(61)
+        cog, _ = self._cog_with_members([missed])
+        grants_file = tmp_path / "timed.json"
+        grants_file.write_text("[]", encoding="utf-8")
+        with patch("bot.timed_roles.TIMED_ROLES_FILE", str(grants_file)), \
+             patch("bot.acquisition_cog.TRIAL_ROLE_NAME", "新人体验15天"), \
+             patch("bot.acquisition_cog.TRIAL_GRANT_DAYS", 15), \
+             patch("bot.acquisition_cog.time.monotonic", return_value=5.0), \
+             patch("bot.acquisition_cog.grant_timed_role",
+                   AsyncMock(return_value=True)) as grant_mock:
+            await cog._backfill_missed_joins("ready")
+            assert grant_mock.await_count == 1
+            await cog._backfill_missed_joins("resumed")
+            assert grant_mock.await_count == 1
+
     async def test_on_resumed_triggers_backfill(self, tmp_path):
         missed = self._recent_member(41)
         cog, _ = self._cog_with_members([missed])

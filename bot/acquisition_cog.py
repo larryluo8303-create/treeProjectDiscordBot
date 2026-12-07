@@ -75,7 +75,10 @@ class AcquisitionCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self._last_backfill_at = 0.0
+        # None = never ran. A 0.0 sentinel would compare against time.monotonic(),
+        # which counts from boot, and skip the first sweep for 15 minutes after
+        # the machine starts.
+        self._last_backfill_at: float | None = None
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -194,7 +197,10 @@ class AcquisitionCog(commands.Cog):
         active grant are left alone (idempotent).
         """
         now = time.monotonic()
-        if now - self._last_backfill_at < _MISSED_JOIN_BACKFILL_COOLDOWN_SECONDS:
+        if (
+            self._last_backfill_at is not None
+            and now - self._last_backfill_at < _MISSED_JOIN_BACKFILL_COOLDOWN_SECONDS
+        ):
             return
         self._last_backfill_at = now
         cutoff = datetime.now(timezone.utc) - timedelta(
