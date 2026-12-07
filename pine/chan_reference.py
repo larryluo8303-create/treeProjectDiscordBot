@@ -1,0 +1,548 @@
+"""缠论·递归结构 —— Python 参考实现（与 chan_theory.pine 的算法一一对应）
+
+依据缠中说禅《教你炒股票108课》：
+    K线包含处理 → 分型 → 笔 → 线段（特征序列）→ 中枢 → 走势类型 → 背驰 → 三类买卖点
+
+递归（第35、84、101课）：
+    f1(a0)=a1 ：K线 → 分型 → 笔 → 线段                     （启动规则）
+    f2(an)=an+1：三段次级别走势重叠 → 中枢 → 走势类型        （递推规则）
+    `Level.process` 就是 f2：先作用于笔序列（笔中枢/类中枢），
+    再作用于线段序列（线段中枢/本级别中枢）。
+
+只依赖标准库。用法：
+    python pine/chan_reference.py                 # 随机行情演示
+    python pine/chan_reference.py data.csv        # CSV 需含 high, low, close 三列（不区分大小写）
+"""
+
+from __future__ import annotations
+
+import csv
+import random
+import sys
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Callable, List, Optional, Sequence, Tuple
+
+# ═══════════════════════════ 数据结构 ═══════════════════════════
+
+
+@dataclass
+class KBar:
+    """合并后的K线"""
+
+    h: float
+    l: float
+    hb: int  # 高点所在原始K线序号
+    lb: int  # 低点所在原始K线序号
+    dir: int  # 相对前一根合并K线的方向：1 向上，-1 向下
+
+
+@dataclass
+class Pt:
+    """分型 / 笔端点 / 线段端点"""
+
+    is_top: bool
+    p: float
+    b: int  # 原始K线序号
+    k: int  # 合并K线序号
+
+
+@dataclass
+class ZS:
+    """中枢：由走势 i0..i1 构成（走势 i 指 z[i] → z[i+1]）"""
+
+    i0: int
+    i1: int
+    zg: float
+    zd: float
+    gg: float
+    dd: float
+    cnt: int = 3  # 构成中枢的次级别走势段数；≥9 即升级（第33课）
+    rel: int = 0  # 与前一中枢关系：1 上涨，-1 下跌，0 扩展/首个（第20课）
+    done: bool = False
+
+
+@dataclass
+class Signal:
+    kind: str  # 1买 2买 3买 2/3买 盘背买 / 卖点同理
+    level: str  # "笔" 或 "段"
+    bar: int
+    price: float
+
+
+# ═══════════════════════════ 笔：包含 → 分型 → 笔 ═══════════════════════════
+
+
+class BiEngine:
+    """逐根K线更新的笔引擎（第62、65、77课）"""
+
+    def __init__(self, min_gap: int = 4):
+        # min_gap=4：顶底分型之间至少 1 根独立K线（严格笔）；3：新笔
+        self.min_gap = min_gap
+        self.ks: List[KBar] = []  # 只保留最近 3 根合并K线
+        self.k_count = 0
+        self.pts: List[Pt] = []  # 笔端点；最后一个可能继续延伸
+        self.last_fx: Optional[Pt] = None
+
+    def _add_fx(self, f: Pt) -> None:
+        self.last_fx = f
+        if not self.pts:
+            self.pts.append(f)
+            return
+        lp = self.pts[-1]
+        if f.is_top == lp.is_top:
+            # 同类分型：顶取更高、底取更低（笔延伸）
+            if (f.is_top and f.p > lp.p) or (not f.is_top and f.p < lp.p):
+                self.pts[-1] = f
+        else:
+            # 异类分型：间隔足够且顶高于底才成笔
+            far_enough = f.k - lp.k >= self.min_gap
+            price_ok = f.p > lp.p if f.is_top else f.p < lp.p
+            if far_enough and price_ok:
+                self.pts.append(f)
+
+    def update(self, i: int, hi: float, lo: float) -> None:
+        if not self.ks:
+            self.ks.append(KBar(hi, lo, i, i, 1))
+            self.k_count = 1
+            return
+        lk = self.ks[-1]
+        if (hi <= lk.h and lo >= lk.l) or (hi >= lk.h and lo <= lk.l):
+            # 包含：向上取高高，向下取低低；按顺序逐根合并
+            if lk.dir == 1:
+                if hi > lk.h:
+                    lk.hb = i
+                if lo > lk.l:
+                    lk.lb = i
+                lk.h, lk.l = max(lk.h, hi), max(lk.l, lo)
+            else:
+                if hi < lk.h:
+                    lk.hb = i
+                if lo < lk.l:
+                    lk.lb = i
+                lk.h, lk.l = min(lk.h, hi), min(lk.l, lo)
+            return
+        self.ks.append(KBar(hi, lo, i, i, 1 if hi > lk.h else -1))
+        self.k_count += 1
+        self.ks = self.ks[-3:]
+        if len(self.ks) == 3:
+            a, b, c = self.ks
+            if b.h > a.h and b.h > c.h:
+                self._add_fx(Pt(True, b.h, b.hb, self.k_count - 2))
+            elif b.l < a.l and b.l < c.l:
+                self._add_fx(Pt(False, b.l, b.lb, self.k_count - 2))
+
+    def state(self) -> Tuple[int, int]:
+        """笔定理（第91课）：当下状态 (方向, 0=分型构造中 / 1=延伸中)"""
+        if not self.pts:
+            return 0, 0
+        lp = self.pts[-1]
+        age = self.k_count - 1 - lp.k
+        opp_fx = (
+            self.last_fx is not None
+            and self.last_fx.is_top != lp.is_top
+            and self.last_fx.k > lp.k
+        )
+        if lp.is_top:
+            d = 1 if age <= 1 else -1
+        else:
+            d = -1 if age <= 1 else 1
+        s = 0 if age <= 1 else (0 if opp_fx else 1)
+        return d, s
+
+
+# ═══════════════════════════ 线段：特征序列（第67、71、77、78课）═══════════════════════════
+
+
+def _sv(p: Sequence[Pt], i: int, sg: float) -> float:
+    """统一到“向上线段”的符号域：向下线段把价格取负"""
+    return sg * p[i].p
+
+
+def _bottom_fx(p: Sequence[Pt], h: int, limit: int, sg: float) -> bool:
+    """第二种情况：h 之后反向线段的特征序列（向上笔）需出现底分型（严格包含处理）"""
+    mh: List[float] = []
+    ml: List[float] = []
+    d = -1
+    k = h + 1
+    while k + 1 <= limit:
+        el, eh = _sv(p, k, sg), _sv(p, k + 1, sg)
+        if not mh:
+            mh.append(eh)
+            ml.append(el)
+        else:
+            lh, ll = mh[-1], ml[-1]
+            if (eh <= lh and el >= ll) or (eh >= lh and el <= ll):
+                if d == 1:
+                    mh[-1], ml[-1] = max(lh, eh), max(ll, el)
+                else:
+                    mh[-1], ml[-1] = min(lh, eh), min(ll, el)
+            else:
+                d = 1 if eh > lh else -1
+                mh.append(eh)
+                ml.append(el)
+                if len(mh) >= 3 and ml[-2] < ml[-3] and ml[-2] < ml[-1]:
+                    return True
+        k += 2
+    return False
+
+
+def _check_end(p: Sequence[Pt], start: int, h: int, limit: int, sg: float) -> bool:
+    """以 start 为起点、h 为假设终点的线段是否被确认"""
+    if not (h - start >= 3 and h + 1 <= limit):
+        return False
+    # 转折点前的特征序列（向下笔），按向上规则处理包含，取最后一个元素
+    lh: Optional[float] = None
+    ll: Optional[float] = None
+    j = start + 1
+    while j <= h - 2:
+        eh, el = _sv(p, j, sg), _sv(p, j + 1, sg)
+        if lh is None or not ((eh <= lh and el >= ll) or (eh >= lh and el <= ll)):
+            lh, ll = eh, el
+        else:
+            lh, ll = max(lh, eh), max(ll, el)
+        j += 2
+    # 转折点后的第一个元素；与前一元素之间不做包含处理（第71课）
+    rl = _sv(p, h + 1, sg)
+    gap = rl > lh
+    # 后续元素与它按向上规则包含；出现更低元素即形成特征序列顶分型
+    fx = False
+    k = h + 2
+    while k + 1 <= limit and not fx:
+        e = _sv(p, k + 1, sg)
+        if e < rl:
+            fx = True
+        else:
+            rl = e
+        k += 2
+    if not fx:
+        return False
+    # 第一种情况（无缺口）直接确认；第二种情况（有缺口）还需第二特征序列出现分型
+    return _bottom_fx(p, h, limit, sg) if gap else True
+
+
+def scan_segment(p: Sequence[Pt], start: int, last: int, min_h: int = -1) -> int:
+    """从 start 寻找线段终点。
+
+    返回终点序号；-1 = 未完成；-2 = 不足三笔即被反向突破。
+    min_h：终点必须在此序号之后（前一线段被判定为延续时使用，第78课）。
+    """
+    if start + 1 > last:
+        return -1
+    sg = -1.0 if p[start].is_top else 1.0
+    v0 = _sv(p, start, sg)
+    h = start + 1
+    while True:
+        hv = _sv(p, h, sg)
+        nxt = brk = -1
+        k = h + 1
+        while k <= last and nxt < 0:
+            v = _sv(p, k, sg)
+            if (k - start) % 2 == 1:
+                if v > hv:
+                    nxt = k
+            elif v < v0 and brk < 0:
+                brk = k
+            k += 1
+        limit = nxt - 1 if nxt >= 0 else last
+        eligible = h > min_h
+        if eligible and _check_end(p, start, h, limit, sg):
+            return h
+        if eligible and brk >= 0:
+            return h if h - start >= 3 else -2
+        if nxt < 0:
+            return -1
+        h = nxt
+
+
+class SegmentBuilder:
+    """增量划分线段；每确认一个新笔端点调用一次 update"""
+
+    def __init__(self) -> None:
+        self.ends: List[int] = []  # 线段端点在笔端点序列中的序号
+        self.min_h = -1
+
+    def update(self, pts: Sequence[Pt], last: int) -> None:
+        if last < 0:
+            return
+        if not self.ends:
+            self.ends.append(0)
+        for _ in range(10):
+            r = scan_segment(pts, self.ends[-1], last, self.min_h)
+            if r >= 0:
+                self.ends.append(r)
+                self.min_h = -1
+            elif r == -2 and len(self.ends) == 1:
+                self.ends[0] += 1
+            elif r == -2:
+                # 新线段不足三笔就突破起点 → 前一线段没有结束，继续延续（第78课）
+                self.min_h = self.ends.pop()
+            else:
+                break
+
+
+# ═══════════════════════════ 中枢 / 走势类型 / 买卖点（递推规则 f2）═══════════════════════════
+
+AreaFn = Callable[[int, int, bool], Optional[float]]
+
+
+class Level:
+    """一个递归层级：对一条“次级别走势”折线计算中枢、走势类型与买卖点"""
+
+    def __init__(self, tag: str, area: AreaFn, pan_bei: bool = True):
+        self.tag = tag
+        self.area = area
+        self.pan_bei = pan_bei
+        self.zss: List[ZS] = []
+        self.next_move = 0
+        self.search_from = 0
+        self.has_cur = False
+        self.b1 = -1  # 最近一次第一类买点的端点序号
+        self.s1 = -1
+        self.signals: List[Signal] = []
+
+    # —— f2：依次处理已完成的次级别走势 ——
+    def process(self, z: Sequence[Pt], last: int) -> None:
+        while self.next_move <= last - 1:
+            m = self.next_move
+            self._eval_signals(z, m)  # 用处理该走势之前的中枢状态判断
+            self._update_zs(z, m)
+            self.next_move += 1
+
+    def _update_zs(self, z: Sequence[Pt], m: int) -> None:
+        lo = min(z[m].p, z[m + 1].p)
+        hi = max(z[m].p, z[m + 1].p)
+        if self.has_cur:
+            c = self.zss[-1]
+            if hi > c.zd and lo < c.zg:
+                # 中枢延伸：任一 [dn, gn] 与 [ZD, ZG] 有重叠（第20课 中心定理一）
+                c.i1 = m
+                c.cnt += 1
+                c.gg, c.dd = max(c.gg, hi), min(c.dd, lo)
+                if len(self.zss) >= 2:
+                    a = self.zss[-2]
+                    if (c.rel == 1 and c.dd <= a.gg) or (c.rel == -1 and c.gg >= a.dd):
+                        c.rel = 0  # 波动区间重叠 → 扩展为高级别中枢
+            else:
+                # 离开后回抽不回中枢 → 中枢破坏（第18课 定理三）；离开段不属于中枢
+                if c.i1 == m - 1 and c.cnt > 3:
+                    c.i1 -= 1
+                    c.cnt -= 1
+                    ps = [z[i].p for i in range(c.i0, c.i1 + 2)]
+                    c.gg, c.dd = max(ps), min(ps)
+                c.done = True
+                self.has_cur = False
+                self.search_from = m
+        if not self.has_cur and m - 2 >= self.search_from:
+            # 三段连续次级别走势的重叠 = 中枢 [max(低), min(高)]（第18课）
+            s = m - 2
+            hs = [max(z[i].p, z[i + 1].p) for i in range(s, m + 1)]
+            ls = [min(z[i].p, z[i + 1].p) for i in range(s, m + 1)]
+            zg, zd, gg, dd = min(hs), max(ls), max(hs), min(ls)
+            if zg > zd:
+                rel = 0
+                if self.zss:
+                    a = self.zss[-1]
+                    rel = 1 if dd > a.gg else (-1 if gg < a.dd else 0)
+                self.zss.append(ZS(s, m, zg, zd, gg, dd, 3, rel))
+                self.has_cur = True
+            else:
+                self.search_from = s + 1
+
+    def _eval_signals(self, z: Sequence[Pt], m: int) -> None:
+        if not self.zss:
+            return
+        P = z[m + 1]
+        c = self.zss[-1]
+        buy = not P.is_top  # 向下走势结束于底 → 考察买点
+        s = -1.0 if buy else 1.0  # s*价格 越大 = 越极端
+        tdir = -1 if buy else 1
+        side = "买" if buy else "卖"
+        txt = ""
+
+        # 第一类：趋势背驰（第24、37课）/ 盘整背驰（第27课）
+        ext = c.dd if buy else c.gg
+        if s * P.p > s * ext:
+            cs = m if self.has_cur else c.i1 + 1  # c 段起点
+            if cs <= m and z[cs].is_top != P.is_top:
+                new_ext = all(not (s * z[j].p > s * P.p) for j in range(cs + 1, m, 2))
+                c_area = self.area(z[cs].b, P.b, not buy)
+                if new_ext and c_area is not None:
+                    if c.rel == tdir and len(self.zss) >= 2:
+                        bs, be = self.zss[-2].i1 + 1, c.i0
+                        if be > bs and z[bs].is_top != P.is_top and z[be].is_top == P.is_top:
+                            b_area = self.area(z[bs].b, z[be].b, not buy)
+                            if b_area is not None and c_area < b_area:
+                                txt = "1" + side
+                                if buy:
+                                    self.b1 = m + 1
+                                else:
+                                    self.s1 = m + 1
+                    elif self.pan_bei:
+                        ai = c.i0 - 1
+                        if ai >= 0 and z[c.i0].is_top == P.is_top and s * P.p > s * z[c.i0].p:
+                            a_area = self.area(z[ai].b, z[c.i0].b, not buy)
+                            if a_area is not None and c_area < a_area:
+                                txt = "盘背" + side
+
+        # 第二类：第一类买卖点后第一次回调不创新低/新高（第17、21课）
+        prev1 = self.b1 if buy else self.s1
+        two = prev1 >= 0 and m + 1 == prev1 + 2 and s * P.p < s * z[prev1].p
+
+        # 第三类：次级别离开中枢后，次级别回抽不回到 ZG/ZD（第20课）
+        three = False
+        if self.has_cur and m >= 1 and c.i1 == m - 1:
+            e3 = c.zg if buy else c.zd
+            q = -s
+            three = q * z[m].p > q * e3 and q * z[m - 1].p < q * e3 and q * P.p > q * e3
+
+        if two and three:
+            txt = "2/3" + side
+        elif two:
+            txt = "2" + side
+        elif three:
+            txt = "3" + side
+        if txt:
+            self.signals.append(Signal(txt, self.tag, P.b, P.p))
+
+    def trend_text(self) -> str:
+        if not self.zss:
+            return "—"
+        c = self.zss[-1]
+        r = 0
+        i = len(self.zss) - 1
+        while i >= 1 and c.rel != 0 and self.zss[i].rel == c.rel:
+            r += 1
+            i -= 1
+        kind = {1: f"上涨（{r + 1}个中枢）", -1: f"下跌（{r + 1}个中枢）"}.get(c.rel, "盘整 / 中枢扩展")
+        return f"{kind} [{c.zd:.2f}, {c.zg:.2f}]" + ("" if c.done else " 进行中")
+
+
+# ═══════════════════════════ MACD 面积（背驰力度，第24课）═══════════════════════════
+
+
+def _ema(a: Sequence[float], n: int) -> List[float]:
+    k = 2 / (n + 1)
+    out, v = [], a[0]
+    for x in a:
+        v = x * k + v * (1 - k)
+        out.append(v)
+    return out
+
+
+def macd_area_fn(close: Sequence[float], fast: int = 12, slow: int = 26, sig: int = 9) -> AreaFn:
+    """返回 area(b1, b2, up)：区间 (b1, b2] 的红柱(up)或绿柱面积"""
+    dif = [a - b for a, b in zip(_ema(close, fast), _ema(close, slow))]
+    hist = [a - b for a, b in zip(dif, _ema(dif, sig))]
+    cu, cd = [0.0], [0.0]
+    for h in hist:
+        cu.append(cu[-1] + max(h, 0.0))
+        cd.append(cd[-1] + max(-h, 0.0))
+
+    def area(b1: int, b2: int, up: bool) -> Optional[float]:
+        if not (0 <= b1 <= b2 < len(hist)):
+            return None
+        arr = cu if up else cd
+        return arr[b2 + 1] - arr[b1 + 1]
+
+    return area
+
+
+# ═══════════════════════════ 整体分析 ═══════════════════════════
+
+
+@dataclass
+class ChanResult:
+    strokes: List[Pt]
+    segments: List[Pt]
+    bi_level: Level
+    seg_level: Level
+    state: Tuple[int, int]
+    signals: List[Signal] = field(default_factory=list)
+
+
+def analyze(high: Sequence[float], low: Sequence[float], close: Sequence[float], min_gap: int = 4) -> ChanResult:
+    """逐根K线运行，与 Pine 指标的计算顺序一致（不使用未来数据）"""
+    area = macd_area_fn(close)
+    eng = BiEngine(min_gap)
+    seg = SegmentBuilder()
+    lb, ls = Level("笔", area), Level("段", area)
+    seg_fed = 0
+    last_ps = 0
+    for i, (h, l) in enumerate(zip(high, low)):
+        eng.update(i, h, l)
+        ps = len(eng.pts)
+        if ps > last_ps:
+            last_ps = ps
+            last = ps - 2  # 已确认的最后一个笔端点
+            if last >= 1:
+                lb.process(eng.pts, last)
+            seg.update(eng.pts, last)
+            seg_pts = [eng.pts[k] for k in seg.ends]
+            locked = len(seg_pts) - 2  # 最后一段仍可能因延续而被撤销
+            if locked >= 1 and locked > seg_fed:
+                seg_fed = locked
+                ls.process(seg_pts, locked)
+    seg_pts = [eng.pts[k] for k in seg.ends]
+    sigs = sorted(lb.signals + ls.signals, key=lambda s: s.bar)
+    return ChanResult(eng.pts, seg_pts, lb, ls, eng.state(), sigs)
+
+
+# ═══════════════════════════ 命令行演示 ═══════════════════════════
+
+
+def _load_csv(path: str) -> Tuple[List[float], List[float], List[float]]:
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        raise ValueError("CSV 为空")
+    keys = {k.lower().strip(): k for k in rows[0]}
+    try:
+        hk, lk, ck = keys["high"], keys["low"], keys["close"]
+    except KeyError as e:
+        raise ValueError("CSV 需含 high, low, close 列") from e
+    return (
+        [float(r[hk]) for r in rows],
+        [float(r[lk]) for r in rows],
+        [float(r[ck]) for r in rows],
+    )
+
+
+def synthetic(n: int = 3000, seed: int = 1) -> Tuple[List[float], List[float], List[float]]:
+    rnd = random.Random(seed)
+    x, H, L, C = 100.0, [], [], []
+    for i in range(n):
+        x += rnd.gauss(0, 1) + (0.15 if (i // 700) % 2 else -0.15)
+        H.append(x + abs(rnd.gauss(0, 0.7)))
+        L.append(x - abs(rnd.gauss(0, 0.7)))
+        C.append(x)
+    return H, L, C
+
+
+STATE_TEXT = {
+    (1, 1): "(1,1) 向上笔延伸",
+    (1, 0): "(1,0) 向上笔·顶分型构造",
+    (-1, 1): "(-1,1) 向下笔延伸",
+    (-1, 0): "(-1,0) 向下笔·底分型构造",
+}
+
+
+def main(argv: List[str]) -> None:
+    if len(argv) > 1:
+        H, L, C = _load_csv(argv[1])
+    else:
+        H, L, C = synthetic()
+    r = analyze(H, L, C)
+    print(f"K线 {len(H)} 根 | 笔 {max(len(r.strokes) - 1, 0)} | 线段 {max(len(r.segments) - 1, 0)}")
+    print(f"笔中枢 {len(r.bi_level.zss)} 个 | 线段中枢 {len(r.seg_level.zss)} 个")
+    print("笔级别走势：", r.bi_level.trend_text())
+    print("线段级别走势：", r.seg_level.trend_text())
+    print("当下笔状态：", STATE_TEXT.get(r.state, "—"))
+    print("买卖点统计：", dict(Counter(f"{s.level}{s.kind}" for s in r.signals)))
+    print("最近 10 个买卖点：")
+    for s in r.signals[-10:]:
+        print(f"  K线#{s.bar:<6} {s.level}{s.kind:<5} {s.price:.2f}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

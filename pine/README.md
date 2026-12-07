@@ -4,6 +4,18 @@
 
 理论依据见 `docs/zh/缠论知识点笔记.md`。
 
+## Python 参考实现
+
+`chan_reference.py` 与 Pine 指标用同一套算法，只依赖 Python 标准库，可以离线验证，也方便以后接入 bot。
+
+```bash
+python pine/chan_reference.py            # 用随机行情演示
+python pine/chan_reference.py data.csv   # CSV 需含 high, low, close 列
+python -m pytest tests/test_chan_reference.py   # 结构性测试
+```
+
+在代码里调用：`analyze(high, low, close)` 返回笔、线段、两级中枢、当下笔状态和全部买卖点。
+
 ## 画面元素
 
 | 元素 | 含义 | 出处 |
