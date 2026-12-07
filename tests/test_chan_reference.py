@@ -117,3 +117,11 @@ def test_signals_carry_theoretical_stop():
         if s.kind in ("3买", "3卖"):
             zd, zg = (float(x) for x in s.note.split()[1].split("–"))
             assert s.stop == pytest.approx(zg if buy else zd, abs=0.01)
+
+
+def test_dif_mode_only_adds_first_class_points():
+    h, l, c = chan.synthetic(6000, seed=2)
+    pick = lambda r: {(s.level, s.kind, s.bar) for s in r.signals if s.kind in ("1买", "1卖")}
+    only_area = pick(chan.analyze(h, l, c, div_mode="area"))
+    either = pick(chan.analyze(h, l, c, div_mode="area_or_dif"))
+    assert only_area and only_area <= either

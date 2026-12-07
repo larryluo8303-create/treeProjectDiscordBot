@@ -292,11 +292,14 @@ AreaFn = Callable[[int, int, bool], Optional[float]]
 class Level:
     """一个递归层级：对一条“次级别走势”折线计算中枢、走势类型与买卖点"""
 
-    def __init__(self, tag: str, area: AreaFn, pan_bei: bool = True, strict: bool = False):
+    def __init__(self, tag: str, area: AreaFn, pan_bei: bool = True, strict: bool = False, div_mode: str = "area_or_dif"):
         # strict=True：前后中枢 [DD,GG] 都不重叠才算趋势（第20课）；False：[ZD,ZG] 不重叠即可
         self.tag = tag
         self.strict = strict
         self.area = area
+        # div_mode："area" 只比 MACD 柱面积；"area_or_dif" 面积缩小或 DIF（黄白线）不创新低/新高即可（第24、25课）
+        self.div_mode = div_mode
+        self.dif_ext = getattr(area, "dif_ext", None)
         self.pan_bei = pan_bei
         self.zss: List[ZS] = []
         self.next_move = 0
@@ -363,6 +366,19 @@ class Level:
             else:
                 self.search_from = s + 1
 
+    def _diverge(self, c0: int, c1: int, r0: int, r1: int, buy: bool) -> bool:
+        """c 段 (c0, c1] 相对参照段 (r0, r1] 是否背驰"""
+        ca, ra = self.area(c0, c1, not buy), self.area(r0, r1, not buy)
+        if ca is None or ra is None:
+            return False
+        if ca < ra:
+            return True  # MACD 柱面积缩小（第24课）
+        if self.div_mode == "area_or_dif" and self.dif_ext is not None:
+            dc, dr = self.dif_ext(c0, c1, buy), self.dif_ext(r0, r1, buy)
+            if dc is not None and dr is not None:
+                return dc > dr if buy else dc < dr  # 黄白线不创新低/新高（第25课）
+        return False
+
     def _eval_signals(self, z: Sequence[Pt], m: int) -> None:
         if not self.zss:
             return
@@ -379,15 +395,20 @@ class Level:
         ext = c.dd if buy else c.gg
         if s * P.p > s * ext:
             cs = m if self.has_cur else c.i1 + 1  # c 段起点
+            if cs < m and z[cs].is_top == P.is_top:
+                cs += 1  # c 段须从反向端点起步（向下的 c 段从顶开始）
             if cs <= m and z[cs].is_top != P.is_top:
                 new_ext = all(not (s * z[j].p > s * P.p) for j in range(cs + 1, m, 2))
-                c_area = self.area(z[cs].b, P.b, not buy)
-                if new_ext and c_area is not None:
+                if new_ext:
                     if c.rel == tdir and len(self.zss) >= 2:
                         bs, be = self.zss[-2].i1 + 1, c.i0
+                        # b 段端点对齐：向下的 b 段从顶开始、到底结束；中枢以反向笔开头时，其第一笔并入 b 段
+                        if z[bs].is_top == P.is_top:
+                            bs += 1
+                        if z[be].is_top != P.is_top:
+                            be += 1
                         if be > bs and z[bs].is_top != P.is_top and z[be].is_top == P.is_top:
-                            b_area = self.area(z[bs].b, z[be].b, not buy)
-                            if b_area is not None and c_area < b_area:
+                            if self._diverge(z[cs].b, P.b, z[bs].b, z[be].b, buy):
                                 txt = "1" + side
                                 stop = P.p  # 再创新低/新高 → 背驰判断失败
                                 if buy:
@@ -397,8 +418,7 @@ class Level:
                     elif self.pan_bei:
                         ai = c.i0 - 1
                         if ai >= 0 and z[c.i0].is_top == P.is_top and s * P.p > s * z[c.i0].p:
-                            a_area = self.area(z[ai].b, z[c.i0].b, not buy)
-                            if a_area is not None and c_area < a_area:
+                            if self._diverge(z[cs].b, P.b, z[ai].b, z[c.i0].b, buy):
                                 txt = "盘背" + side
                                 stop = P.p
                                 # 盘整背驰构成类第一类买卖点（第27课），其后可出类二类
@@ -477,6 +497,14 @@ def macd_area_fn(close: Sequence[float], fast: int = 12, slow: int = 26, sig: in
         arr = cu if up else cd
         return arr[b2 + 1] - arr[b1 + 1]
 
+    def dif_ext(b1: int, b2: int, low: bool) -> Optional[float]:
+        """区间 (b1, b2] 内 DIF 的最低值(low)或最高值"""
+        if not (0 <= b1 < b2 < len(dif)):
+            return None
+        seg = dif[b1 + 1 : b2 + 1]
+        return min(seg) if low else max(seg)
+
+    area.dif_ext = dif_ext  # type: ignore[attr-defined]
     return area
 
 
@@ -494,13 +522,19 @@ class ChanResult:
 
 
 def analyze(
-    high: Sequence[float], low: Sequence[float], close: Sequence[float], min_gap: int = 4, strict: bool = False
+    high: Sequence[float],
+    low: Sequence[float],
+    close: Sequence[float],
+    min_gap: int = 4,
+    strict: bool = False,
+    div_mode: str = "area_or_dif",
 ) -> ChanResult:
     """逐根K线运行，与 Pine 指标的计算顺序一致（不使用未来数据）"""
     area = macd_area_fn(close)
     eng = BiEngine(min_gap)
     seg = SegmentBuilder()
-    lb, ls = Level("笔", area, strict=strict), Level("段", area, strict=strict)
+    lb = Level("笔", area, strict=strict, div_mode=div_mode)
+    ls = Level("段", area, strict=strict, div_mode=div_mode)
     seg_fed = 0
     last_ps = 0
     for i, (h, l) in enumerate(zip(high, low)):

@@ -38,6 +38,7 @@ grpSig     = "背驰 / 买卖点"
 sigLevel   = input.string("笔", "买卖点级别", options = ["笔", "线段", "两者"], group = grpSig)
 showPanBei = input.bool(true, "显示盘整背驰（及其后的类2买/类2卖）", group = grpSig)
 strictTrend = input.bool(false, "趋势判定用严格标准 GG/DD（第20课）", group = grpSig, tooltip = "关闭（默认，宽松）：前后中枢区间 [ZD,ZG] 不重叠即算趋势，常见于缠论软件。\n打开（严格）：前后中枢的整个波动区间 [DD,GG] 都不重叠才算趋势，否则视为中枢扩展；笔级别很少满足，1买/1卖会很少。")
+divMode    = input.string("面积或DIF（黄白线）", "背驰判定", options = ["MACD面积", "面积或DIF（黄白线）"], group = grpSig, tooltip = "MACD面积：c 段的 MACD 柱面积小于参照段才算背驰（第24课）。\n面积或DIF：面积缩小，或者 DIF（黄白线）不创新低/新高，二者满足其一即算背驰（第25课），1买/1卖会更多。")
 fastLen    = input.int(12, "MACD 快线", group = grpSig, inline = "m")
 slowLen    = input.int(26, "慢线", group = grpSig, inline = "m")
 sigLen     = input.int(9, "信号", group = grpSig, inline = "m")
@@ -65,6 +66,31 @@ f_area(int b1, int b2, bool up) =>
     int c2 = math.min(math.max(o2, 0), 4900)
     float v = up ? cumUp[c2] - cumUp[c1] : cumDn[c2] - cumDn[c1]
     inRange ? v : na
+
+// 区间 (b1, b2] 内 DIF 的最低值(low=true)或最高值
+f_difExt(int b1, int b2, bool low) =>
+    int o1 = bar_index - b1 - 1
+    int o2 = bar_index - b2
+    float v = na
+    if o2 >= 0 and o1 >= o2 and o1 <= 4900
+        for k = o2 to o1
+            float d = dif[k]
+            v := na(v) ? d : low ? math.min(v, d) : math.max(v, d)
+    v
+
+// c 段 (c0, c1] 相对参照段 (r0, r1] 是否背驰：面积缩小，或（可选）黄白线不创新低/新高
+f_diverge(int c0, int c1, int r0, int r1, bool buy) =>
+    float cA = f_area(c0, c1, not buy)
+    float rA = f_area(r0, r1, not buy)
+    bool res = false
+    if not na(cA) and not na(rA)
+        res := cA < rA
+        if not res and divMode != "MACD面积"
+            float dc = f_difExt(c0, c1, buy)
+            float dr = f_difExt(r0, r1, buy)
+            if not na(dc) and not na(dr)
+                res := buy ? dc > dr : dc < dr
+    res
 
 // ─────────────────────────────── 数据结构 ───────────────────────────────
 // 理论止损线
@@ -508,6 +534,8 @@ method evalSignals(Level L, array<Pt> z, int m) =>
         float ext = buy ? c.dd : c.gg
         if s * P.p > s * ext
             int cs = L.hasCur ? m : c.i1 + 1           // c 段起点
+            if cs < m and z.get(cs).isTop == P.isTop
+                cs += 1                                 // c 段须从反向端点起步（向下的 c 段从顶开始）
             if cs <= m and z.get(cs).isTop != P.isTop
                 bool newExt = true
                 int j = cs + 1
@@ -515,15 +543,18 @@ method evalSignals(Level L, array<Pt> z, int m) =>
                     if s * z.get(j).p > s * P.p
                         newExt := false
                     j += 2
-                float cA = f_area(z.get(cs).b, P.b, not buy)
                 if newExt
                     if c.rel == tdir and n >= 2
                         // a+A+b+B+c：比较 c 段与 b 段的 MACD 面积
                         int bs = L.zss.get(n - 2).i1 + 1
                         int be = c.i0
+                        // b 段端点对齐：向下的 b 段从顶开始、到底结束；中枢以反向笔开头时，其第一笔并入 b 段
+                        if z.get(bs).isTop == P.isTop
+                            bs += 1
+                        if z.get(be).isTop != P.isTop
+                            be += 1
                         if be > bs and z.get(bs).isTop != P.isTop and z.get(be).isTop == P.isTop
-                            float bA = f_area(z.get(bs).b, z.get(be).b, not buy)
-                            if cA < bA
+                            if f_diverge(z.get(cs).b, P.b, z.get(bs).b, z.get(be).b, buy)
                                 txt := buy ? "1买" : "1卖"
                                 col := buy ? color.new(color.lime, 0) : color.new(color.red, 0)
                                 stop := P.p   // 再创新低/新高 → 背驰判断失败
@@ -537,8 +568,7 @@ method evalSignals(Level L, array<Pt> z, int m) =>
                         // 只有一个中枢：离开段与进入段比较
                         int ai = c.i0 - 1
                         if ai >= 0 and z.get(c.i0).isTop == P.isTop and s * P.p > s * z.get(c.i0).p
-                            float aA = f_area(z.get(ai).b, z.get(c.i0).b, not buy)
-                            if cA < aA
+                            if f_diverge(z.get(cs).b, P.b, z.get(ai).b, z.get(c.i0).b, buy)
                                 txt := buy ? "盘背买" : "盘背卖"
                                 col := color.new(color.gray, 0)
                                 stop := P.p
