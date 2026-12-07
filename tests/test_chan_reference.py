@@ -88,3 +88,17 @@ def test_inclusion_merge_up_and_down():
     # 第3根被第2根包含（向上）→ 合并为 [10.5, 12]；之后出现顶分型
     assert eng.last_fx is not None and eng.last_fx.is_top
     assert eng.last_fx.p == 12 and eng.last_fx.b == 1
+
+
+def test_third_class_signals_carry_reference_center():
+    h, l, c = chan.synthetic(6000, seed=3)
+    r = chan.analyze(h, l, c)
+    threes = [s for s in r.signals if "3" in s.kind]
+    assert threes
+    for s in threes:
+        assert s.note.startswith("参考 ")
+        zd, zg = (float(x) for x in s.note.split()[1].split("–"))
+        assert zd < zg
+        # 买点回抽低点在 ZG 之上，卖点反抽高点在 ZD 之下
+        assert s.price > zg if s.kind.endswith("买") else s.price < zd
+    assert all(s.note == "" for s in r.signals if "3" not in s.kind)

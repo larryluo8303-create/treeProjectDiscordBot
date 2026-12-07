@@ -69,6 +69,7 @@ class Signal:
     level: str  # "笔" 或 "段"
     bar: int
     price: float
+    note: str = ""  # 3买/3卖：参考中枢区间，离开段穿越整个中枢时注明“穿越”
 
 
 # ═══════════════════════════ 笔：包含 → 分型 → 笔 ═══════════════════════════
@@ -408,11 +409,14 @@ class Level:
         two = prev1 >= 0 and m + 1 == prev1 + 2 and s * P.p < s * z[prev1].p
 
         # 第三类：次级别离开中枢后，次级别回抽不回到 ZG/ZD（第20课）
-        three = False
+        three, note = False, ""
         if self.has_cur and m >= 1 and c.i1 == m - 1:
             e3 = c.zg if buy else c.zd
             q = -s
             three = q * z[m].p > q * e3 and q * z[m - 1].p < q * e3 and q * P.p > q * e3
+            if three:
+                cross = q * z[m - 1].p < q * (c.zd if buy else c.zg)
+                note = f"参考 {c.zd:.2f}–{c.zg:.2f}" + (" 穿越" if cross else "")
 
         if two and three:
             txt = lei + "2/3" + side
@@ -421,7 +425,7 @@ class Level:
         elif three:
             txt = "3" + side
         if txt:
-            self.signals.append(Signal(txt, self.tag, P.b, P.p))
+            self.signals.append(Signal(txt, self.tag, P.b, P.p, note))
 
     def trend_text(self) -> str:
         if not self.zss:
@@ -561,7 +565,7 @@ def main(argv: List[str]) -> None:
     print("买卖点统计：", dict(Counter(f"{s.level}{s.kind}" for s in r.signals)))
     print("最近 10 个买卖点：")
     for s in r.signals[-10:]:
-        print(f"  K线#{s.bar:<6} {s.level}{s.kind:<5} {s.price:.2f}")
+        print(f"  K线#{s.bar:<6} {s.level}{s.kind:<5} {s.price:.2f}  {s.note}")
 
 
 if __name__ == "__main__":

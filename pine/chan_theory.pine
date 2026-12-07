@@ -449,8 +449,8 @@ method updateZS(Level L, array<Pt> z, int m) =>
             L.searchFrom := s + 1
     L
 
-f_sig(Level L, Pt P, string txt, bool buy, color col) =>
-    label.new(P.b, P.p, L.tag + txt, style = buy ? label.style_label_up : label.style_label_down, color = col, textcolor = color.white, size = size.small)
+f_sig(Level L, Pt P, string txt, bool buy, color col, string note = "") =>
+    label.new(P.b, P.p, L.tag + txt + note, style = buy ? label.style_label_up : label.style_label_down, color = col, textcolor = color.white, size = size.small)
     L.sigBar := bar_index
     L.sigBuy := buy
     alert(syminfo.ticker + " " + L.tag + txt + " @ " + str.tostring(P.p, format.mintick), alert.freq_once_per_bar)
@@ -521,11 +521,15 @@ method evalSignals(Level L, array<Pt> z, int m) =>
 
         // ── 第三类：次级别离开中枢后，次级别回抽不回到 ZG/ZD（第20课）──
         bool three = false
+        string note = ""
         if L.hasCur and m >= 1 and c.i1 == m - 1
             float e3 = buy ? c.zg : c.zd
             float q = -s
             if q * z.get(m).p > q * e3 and q * z.get(m - 1).p < q * e3 and q * P.p > q * e3
                 three := true
+                // 小字：参考中枢区间；离开段起点在中枢另一侧之外 → 穿越（急拉/急跌穿过整个中枢）
+                bool cross = q * z.get(m - 1).p < q * (buy ? c.zd : c.zg)
+                note := "\n参考 " + str.tostring(c.zd, format.mintick) + "–" + str.tostring(c.zg, format.mintick) + (cross ? " 穿越" : "")
 
         if two and three
             txt := lei + (buy ? "2/3买" : "2/3卖")
@@ -538,7 +542,7 @@ method evalSignals(Level L, array<Pt> z, int m) =>
             col := buy ? color.new(color.teal, 0) : color.new(color.maroon, 0)
 
         if txt != ""
-            f_sig(L, P, txt, buy, col)
+            f_sig(L, P, txt, buy, col, three ? note : "")
     L
 
 // f2：依次处理已完成的次级别走势（z 的最后一个点 lastIdx 必须已确认）
