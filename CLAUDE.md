@@ -26,7 +26,13 @@ Chinese docs mirror the English ones under `docs/zh/`.
 | `bot/listener.py` | `MessageListener` Cog: on_message, queue worker, offline backfill, learning from owner posts |
 | `bot/rag.py` | `run_rag_pipeline`: embed → Chroma top_k → distance filter → GPT generate → parse CONFIDENCE |
 | `bot/confidence.py` | `route_answer`: auto_reply vs forward_to_owner |
-| `bot/review.py` | Owner DM Approve / Edit / Reject, `data/review_queue.json` |
+| `bot/review.py` | Owner review DM embed (`send_for_review`), legacy one-hour view used by `/ask` |
+| `bot/review_actions.py` | Shared approve / edit / reject, persistent review buttons, timeout fallback, daily review digest |
+| `bot/review_queue.py` | Review items (`data/review_queue.json`); the status check makes each item answerable once |
+| `bot/tickers.py` | Ticker extraction / aliases, used by hybrid search and the watchlist |
+| `bot/watchlist.py` | `/watch` `/unwatch` `/watchlist`, DM subscribers when the owner posts about a ticker |
+| `bot/gap_lessons.py` | Weekly DM of unanswered questions; owner's voice/text replies are ingested |
+| `bot/evaluation.py` + `scripts/eval_rag.py` | Golden-set evaluation (`eval/golden_set.json`) |
 | `bot/commands.py` | Slash commands (ops + promotion) |
 | `bot/config.py` | All settings, read from `.env` |
 | `bot/api/` | FastAPI: admin routes (auth, review, kb, config, stats) and public client routes, WebSocket |
@@ -48,6 +54,7 @@ cp .env.example .env          # set DISCORD_BOT_TOKEN, OPENAI_API_KEY, OWNER_USE
 python -m ingestion.ingest    # build the ChromaDB knowledge base
 python -m bot.main            # run the bot
 pytest                        # tests
+python scripts/eval_rag.py --offline   # golden-set eval; drop --offline for retrieval, add --generate for answers
 
 # Clients (each folder)
 npm install && npm test       # vitest
@@ -65,3 +72,5 @@ Docker: `docker compose up -d` (mounts `chromadb_store/`, `logs/`, `data/`).
 - The bot must not give trading signals or concrete buy/sell prices: signal questions are routed to the owner and prices are redacted. Keep those guards when changing the RAG or routing code.
 - Cog load order in `bot/main.py` matters; add new Cogs deliberately.
 - Add or update tests in `tests/` for behaviour changes and run `pytest` before committing.
+- After changing prompts, retrieval or routing, run `scripts/eval_rag.py` and compare with the previous report (`--baseline`).
+- Tests must not write to real `data/` files: point module-level file paths at `tmp_path` with `monkeypatch`.

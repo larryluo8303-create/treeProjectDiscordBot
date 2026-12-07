@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import os
 import time
 from datetime import timedelta
 
@@ -32,6 +31,8 @@ from bot.config import (
     FEATURE_SAFETY_GUARDRAILS_CANARY_CHANNEL_IDS,
     FEATURE_SESSION_SUMMARY,
     FEATURE_SESSION_SUMMARY_CANARY_CHANNEL_IDS,
+    FEATURE_SOURCE_CITATIONS,
+    FEATURE_SOURCE_CITATIONS_CANARY_CHANNEL_IDS,
     GLOBAL_MAX_PER_MINUTE,
     GUARDRAIL_DISCLAIMER,
     GUARDRAIL_MODE,
@@ -57,9 +58,10 @@ from bot.config import (
     WELCOME_FLOW_ENABLED,
     SESSION_SUMMARY_KEEP_RECENT,
     SESSION_SUMMARY_TRIGGER_MESSAGES,
+    SOURCE_CITATIONS_MAX,
     get_locale,
 )
-from bot.confidence import is_signal_query, route_answer
+from bot.confidence import is_fallback_answer, is_signal_query, route_answer
 from bot.feature_flags import is_feature_enabled_for_channel
 from bot.promo_config import (
     get_auto_reply_cta,
@@ -70,9 +72,10 @@ from bot.promo_config import (
     should_append_cta,
 )
 from bot.auto_mod import _DISCORD_INVITE, _EXTERNAL_PLATFORM_LINKS, _SPAM_KEYWORDS
-from bot.rag import analyze_image, retrieve_context, run_rag_pipeline
+from bot.rag import analyze_image, format_citations, retrieve_context, run_rag_pipeline
 from bot.review import notify_owner_auto_reply, send_for_review
 from bot.stats import bot_stats
+from bot.voice import get_voice_attachment, transcribe_voice_attachment
 
 logger = logging.getLogger(__name__)
 
@@ -631,19 +634,7 @@ class MessageListener(commands.Cog):
     @staticmethod
     def _get_voice_attachment(message: discord.Message) -> discord.Attachment | None:
         """Return a Discord voice-note attachment only (not arbitrary audio files)."""
-        for att in message.attachments:
-            # Preferred: discord.py marks voice messages via duration + waveform.
-            is_voice = getattr(att, "is_voice_message", None)
-            if callable(is_voice) and is_voice():
-                return att
-            # Fallback for partial/cached payloads: Discord names them voice-message.*
-            name = (att.filename or "").lower()
-            ct = (att.content_type or "").lower()
-            if name.startswith("voice-message") and (
-                ct.startswith("audio/") or name.endswith((".ogg", ".mp3", ".m4a", ".wav", ".webm"))
-            ):
-                return att
-        return None
+        return get_voice_attachment(message)
 
     @staticmethod
     def _voice_reject_reason(voice_att: discord.Attachment) -> str | None:
@@ -687,32 +678,9 @@ class MessageListener(commands.Cog):
         language: str | None = "zh",
     ) -> str | None:
         """Transcribe a Discord voice note with Whisper. Returns text or None."""
-        import tempfile
-
-        audio_bytes = await voice_att.read()
-        suffix = ".ogg"
-        if voice_att.filename:
-            ext = os.path.splitext(voice_att.filename)[1]
-            if ext:
-                suffix = ext
-
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-            tmp.write(audio_bytes)
-            tmp_path = tmp.name
-
-        try:
-            with open(tmp_path, "rb") as f:
-                kwargs: dict = {"model": "whisper-1", "file": f}
-                if language:
-                    kwargs["language"] = language
-                transcript = await self.openai_client.audio.transcriptions.create(**kwargs)
-            text = (transcript.text or "").strip()
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-
+        text = await transcribe_voice_attachment(
+            self.openai_client, voice_att, language=language,
+        )
         if text and len(text) > _VOICE_MEMORY_CHARS:
             text = text[:_VOICE_MEMORY_CHARS].rstrip() + "…"
         return text or None
@@ -1149,6 +1117,7 @@ class MessageListener(commands.Cog):
             context_count=len(context_chunks),
             best_distance=best_distance,
             question=user_text,
+            is_image=bool(image_urls),
         )
 
         # Safety guardrails: high-risk content can be forced to owner review.
@@ -1219,6 +1188,27 @@ class MessageListener(commands.Cog):
         if routing["action"] == "auto_reply":
             reply_text = routing["answer"]
 
+            # ── Source citations: link the owner posts the answer drew on ──
+            if (
+                context_chunks
+                and not image_urls
+                and "clarification" not in routing["reason"]
+                and not is_fallback_answer(reply_text)
+                and is_feature_enabled_for_channel(
+                    FEATURE_SOURCE_CITATIONS,
+                    FEATURE_SOURCE_CITATIONS_CANARY_CHANNEL_IDS,
+                    message.channel.id,
+                )
+            ):
+                guild = getattr(message, "guild", None)
+                citations = format_citations(
+                    context_chunks,
+                    getattr(guild, "id", None),
+                    SOURCE_CITATIONS_MAX,
+                )
+                if citations and len(reply_text) + len(citations) + 2 <= DISCORD_MAX_LENGTH:
+                    reply_text = f"{reply_text}\n\n{citations}"
+
             # ── Promotion: append CTA to auto-replies in promo channels ──
             in_promo = is_promo_channel(message.channel.id)
             if in_promo:
@@ -1256,19 +1246,9 @@ class MessageListener(commands.Cog):
                 )
             )
         else:
-            # Forward to owner for review
-            await send_for_review(
-                bot=self.bot,
-                original_message=message,
-                draft_answer=routing["answer"],
-                confidence=confidence,
-                context_snippets=context_chunks[:3],
-                collection=self.collection,
-                openai_client=self.openai_client,
-            )
-            self._record_reply(message.author.id)
-
-            # Also add to the app review queue
+            # Forward to owner for review. The queue item comes first: its id
+            # keys the persistent DM buttons, the app queue and the timeout fallback.
+            review_item_id = None
             try:
                 from bot.review_queue import review_queue
                 from bot.api.ws import ws_manager
@@ -1283,13 +1263,28 @@ class MessageListener(commands.Cog):
                     confidence=confidence,
                     context_snippets=context_chunks[:3] if context_chunks else [],
                     jump_url=getattr(message, "jump_url", ""),
+                    reason=routing["reason"],
                 )
+                review_item_id = item.id
                 await ws_manager.broadcast({
                     "type": "review_request",
                     "item": item.to_dict(),
                 })
             except Exception as exc:
-                logger.debug("Failed to enqueue review item: %s", exc)
+                logger.warning("Failed to enqueue review item: %s", exc)
+
+            await send_for_review(
+                bot=self.bot,
+                original_message=message,
+                draft_answer=routing["answer"],
+                confidence=confidence,
+                context_snippets=context_chunks[:3],
+                collection=self.collection,
+                openai_client=self.openai_client,
+                review_item_id=review_item_id,
+                question_text=user_text,
+            )
+            self._record_reply(message.author.id)
 
             # ── Promotion: send signal CTA when a signal query is forwarded ──
             if is_promo_channel(message.channel.id) and is_signal_query(user_text):
