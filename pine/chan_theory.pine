@@ -632,6 +632,9 @@ method firstClass(Level L, array<Pt> z, int m, Pt P) =>
                                 bs += 1
                             if z.get(be).isTop != P.isTop
                                 be += 1
+                            if be <= bs and be >= 1
+                                // 两个中枢首尾相接、中间没有单独的连接段：取进入 B 的那一段（B 起点之前的同向一笔）作 b 段
+                                bs := be - 1
                             if be > bs and z.get(bs).isTop != P.isTop and z.get(be).isTop == P.isTop
                                 bool ok = f_diverge(z.get(cs).b, P.b, z.get(bs).b, z.get(be).b, buy)
                                 if ok and zeroAxis

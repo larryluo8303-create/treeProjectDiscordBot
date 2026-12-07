@@ -508,6 +508,9 @@ class Level:
                 bs += 1
             if z[be].is_top != P.is_top:
                 be += 1
+            if be <= bs and be >= 1:
+                # 两个中枢首尾相接、中间没有单独的连接段：取进入 B 的那一段（B 起点之前的同向一笔）作 b 段
+                bs = be - 1
             if be > bs and z[bs].is_top != P.is_top and z[be].is_top == P.is_top:
                 ok = self._diverge(z[cs].b, P.b, z[bs].b, z[be].b, buy)
                 if ok and self.zero_axis:
