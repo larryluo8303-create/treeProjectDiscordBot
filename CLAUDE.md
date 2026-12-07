@@ -74,3 +74,4 @@ Docker: `docker compose up -d` (mounts `chromadb_store/`, `logs/`, `data/`).
 - Add or update tests in `tests/` for behaviour changes and run `pytest` before committing.
 - After changing prompts, retrieval or routing, run `scripts/eval_rag.py` and compare with the previous report (`--baseline`).
 - Tests must not write to real `data/` files: point module-level file paths at `tmp_path` with `monkeypatch`.
+- Development workflow (roles, PR rules, review tiers, deploy checklist): see `docs/WORKFLOW.md`. PRs must follow `.github/pull_request_template.md`; config changes (e.g. new `.env` settings) must be called out in the PR's deploy notes.
