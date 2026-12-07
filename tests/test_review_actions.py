@@ -9,6 +9,8 @@ import pytest
 import bot.review_actions as ra
 from bot.review_queue import ReviewQueue
 
+_real_owner_already_replied = ra.owner_already_replied
+
 
 @pytest.fixture
 def queue(tmp_path, monkeypatch):
@@ -20,10 +22,12 @@ def queue(tmp_path, monkeypatch):
     monkeypatch.setattr(ra, "_DIGEST_STATE_FILE", str(tmp_path / "digest.json"))
     monkeypatch.setattr(ra, "_broadcast", AsyncMock())
     monkeypatch.setattr(ra, "learn_qa", AsyncMock())
+    monkeypatch.setattr(ra, "owner_already_replied", AsyncMock(return_value=False))
     return q
 
 
-def _add(q, *, question="大盘怎么看?", draft="偏强震荡", confidence=6, reason="", age=0.0):
+def _add(q, *, question="大盘怎么看?", draft="偏强震荡", confidence=6,
+         reason="confidence 6 < threshold 7", age=0.0):
     item = q.add(
         channel_id=1, channel_name="general", message_id=100 + len(q._items),
         author_name="m", author_id=5, question=question, draft_answer=draft,
@@ -283,3 +287,170 @@ class TestSendDigest:
              patch.object(ra, "REVIEW_DIGEST_HOUR_ET", 20):
             assert await ra.send_review_digest(bot, now) == 0
         bot.fetch_user.assert_not_awaited()
+
+
+# ── Regression tests for code-review findings ────────────────────────────────
+
+
+class TestFallbackSafety:
+    def test_legacy_item_without_reason_never_posts_draft(self, queue):
+        item = _add(queue, confidence=9, reason="")
+        assert ra.fallback_kind(item) == "holding"
+
+    def test_guardrail_hit_in_draft_is_holding_even_without_reason_text(self, queue):
+        item = _add(queue, confidence=9, reason="confidence 6 < threshold 7",
+                    draft="满仓梭哈，稳赚不赔")
+        assert ra.fallback_kind(item) == "holding"
+
+
+@pytest.mark.asyncio
+class TestFallbackSkips:
+    async def test_too_old_items_are_skipped(self, queue, monkeypatch):
+        post = AsyncMock(return_value=True)
+        monkeypatch.setattr(ra, "post_reply", post)
+        monkeypatch.setattr(ra, "owner_already_replied", AsyncMock(return_value=False))
+        _add(queue, reason="confidence 6 < threshold 7", age=10 * 3600)
+        with patch.object(ra, "REVIEW_FALLBACK_ENABLED", True), \
+             patch.object(ra, "REVIEW_FALLBACK_MAX_AGE_HOURS", 6):
+            assert await ra.run_fallbacks(MagicMock()) == 0
+        post.assert_not_awaited()
+
+    async def test_owner_reply_in_channel_closes_item(self, queue, monkeypatch):
+        post = AsyncMock(return_value=True)
+        monkeypatch.setattr(ra, "post_reply", post)
+        monkeypatch.setattr(ra, "owner_already_replied", AsyncMock(return_value=True))
+        item = _add(queue, reason="confidence 6 < threshold 7", age=3600)
+        with patch.object(ra, "REVIEW_FALLBACK_ENABLED", True):
+            assert await ra.run_fallbacks(MagicMock()) == 0
+        post.assert_not_awaited()
+        assert queue.get(item.id).status == "owner_answered"
+
+    async def test_raising_post_is_undone(self, queue, monkeypatch):
+        monkeypatch.setattr(ra, "post_reply", AsyncMock(side_effect=RuntimeError("boom")))
+        monkeypatch.setattr(ra, "owner_already_replied", AsyncMock(return_value=False))
+        item = _add(queue, reason="confidence 6 < threshold 7", age=3600)
+        with patch.object(ra, "REVIEW_FALLBACK_ENABLED", True):
+            assert await ra.run_fallbacks(MagicMock()) == 0
+        stored = queue.get(item.id)
+        assert stored.status == "pending" and stored.fallback == ""
+
+
+def _history_channel(messages):
+    channel = MagicMock()
+
+    async def history(**kwargs):
+        for m in messages:
+            yield m
+
+    channel.history = history
+    return channel
+
+
+def _owner_msg(*, reply_to=None, mentions=()):
+    return SimpleNamespace(
+        author=SimpleNamespace(id=42, bot=False),
+        reference=SimpleNamespace(message_id=reply_to) if reply_to else None,
+        mentions=[SimpleNamespace(id=m) for m in mentions],
+    )
+
+
+@pytest.mark.asyncio
+class TestOwnerAlreadyReplied:
+    async def _check(self, queue, monkeypatch, messages):
+        monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
+        monkeypatch.setattr(ra, "resolve_channel", AsyncMock(return_value=_history_channel(messages)))
+        item = _add(queue)
+        return item, await _real_owner_already_replied(MagicMock(), item)
+
+    async def test_reply_reference_counts(self, queue, monkeypatch):
+        monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
+        item = _add(queue)
+        monkeypatch.setattr(ra, "resolve_channel", AsyncMock(
+            return_value=_history_channel([_owner_msg(reply_to=item.message_id)])))
+        assert await _real_owner_already_replied(MagicMock(), item) is True
+
+    async def test_mention_of_asker_counts(self, queue, monkeypatch):
+        _, replied = await self._check(queue, monkeypatch, [_owner_msg(mentions=(5,))])
+        assert replied is True
+
+    async def test_unrelated_owner_post_does_not_count(self, queue, monkeypatch):
+        _, replied = await self._check(queue, monkeypatch, [_owner_msg()])
+        assert replied is False
+
+
+@pytest.mark.asyncio
+class TestPostFailures:
+    async def test_raising_post_reopens_item(self, queue, monkeypatch):
+        monkeypatch.setattr(ra, "post_reply", AsyncMock(side_effect=AttributeError("no bot")))
+        item = _add(queue)
+        with pytest.raises(RuntimeError):
+            await ra.approve(None, item.id)
+        assert queue.get(item.id).status == "pending"
+
+    async def test_post_reply_without_bot_returns_false(self):
+        assert await ra.post_reply(None, 1, 2, "x") is False
+
+
+class TestDigestLength:
+    def test_long_items_split_so_nothing_is_cut(self, queue):
+        items = [
+            _add(queue, question="问" * 300, draft="答" * 500) for _ in range(5)
+        ]
+        for i in items:
+            i.jump_url = "https://discord.com/channels/123456789012345678/123456789012345678/123456789012345678"
+        messages = ra.build_digest_messages(items)
+        assert all(len(text) <= 1900 for text, _ in messages)
+        rows = sum(len({c.row for c in view.children}) for _, view in messages)
+        assert rows == 5
+        # Every item's number appears in exactly one message text.
+        joined = "\n".join(text for text, _ in messages)
+        for n in range(1, 6):
+            assert f"**{n}.**" in joined
+
+
+def _digest_message(items):
+    text, view = ra.build_digest_messages(items)[0]
+    rows = {}
+    for child in view.children:
+        rows.setdefault(child.row, []).append(SimpleNamespace(
+            custom_id=child.item.custom_id, label=child.item.label,
+        ))
+    components = [SimpleNamespace(children=rows[r]) for r in sorted(rows)]
+    return SimpleNamespace(content=text, components=components)
+
+
+@pytest.mark.asyncio
+class TestDigestPerItemUpdate:
+    async def test_acting_on_one_item_keeps_the_others(self, queue, monkeypatch):
+        monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
+        monkeypatch.setattr(ra, "post_reply", AsyncMock(return_value=True))
+        items = [_add(queue, question=f"问题{i}?") for i in range(3)]
+        interaction = _interaction(42)
+        interaction.message = _digest_message(items)
+        await ra.ReviewButton("approve", items[0].id).callback(interaction)
+        kwargs = interaction.edit_original_response.call_args.kwargs
+        remaining = {c.item_id for c in kwargs["view"].children}
+        assert remaining == {items[1].id, items[2].id}
+        assert len(kwargs["view"].children) == 6
+        assert "问题1" in kwargs["content"] and "1. ✅" in kwargs["content"]
+
+    async def test_single_review_dm_is_replaced(self, queue, monkeypatch):
+        monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
+        monkeypatch.setattr(ra, "post_reply", AsyncMock(return_value=True))
+        item = _add(queue)
+        view = ra.build_review_view(item.id)
+        interaction = _interaction(42)
+        interaction.message = SimpleNamespace(content=None, components=[SimpleNamespace(
+            children=[SimpleNamespace(custom_id=c.item.custom_id, label=c.item.label)
+                      for c in view.children])])
+        await ra.ReviewButton("approve", item.id).callback(interaction)
+        assert interaction.edit_original_response.call_args.kwargs["view"] is None
+
+
+class TestListenerOwnerReplyHook:
+    def test_owner_reply_closes_pending_review(self, queue, monkeypatch):
+        from bot.listener import MessageListener
+        monkeypatch.setattr("bot.review_queue.review_queue", queue)
+        item = _add(queue)
+        MessageListener._resolve_review_answered_by_owner(item.message_id)
+        assert queue.get(item.id).status == "owner_answered"

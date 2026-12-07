@@ -25,6 +25,7 @@ from bot.config import (
     REVIEW_FALLBACK_AI_LABEL,
     REVIEW_FALLBACK_ENABLED,
     REVIEW_FALLBACK_HOLDING_TEXT,
+    REVIEW_FALLBACK_MAX_AGE_HOURS,
     REVIEW_FALLBACK_MIN_CONFIDENCE,
     REVIEW_FALLBACK_MINUTES,
 )
@@ -55,8 +56,18 @@ def configure(collection, openai_client) -> None:
 
 
 async def post_reply(bot, channel_id: int, message_id: int, text: str) -> bool:
-    """Reply to the original question; fall back to a plain channel message."""
-    channel = await resolve_channel(bot, channel_id)
+    """Reply to the original question; fall back to a plain channel message.
+
+    Returns False (never raises) when the answer could not be posted.
+    """
+    if bot is None:
+        logger.warning("Cannot post review answer — bot reference not set")
+        return False
+    try:
+        channel = await resolve_channel(bot, channel_id)
+    except Exception as exc:
+        logger.error("Could not resolve channel %s: %s", channel_id, exc)
+        return False
     if channel is None:
         return False
     text = text[:DISCORD_MAX_LENGTH]
@@ -101,7 +112,9 @@ async def learn_qa(item: ReviewItem, answer: str, source: str) -> None:
                 "type": "qa_pair",
                 "source": source,
                 "channel_id": str(item.channel_id),
-                "message_id": str(item.message_id),
+                # The member's question, not an owner post: kept out of
+                # "message_id" so citations never link it as a source.
+                "question_message_id": str(item.message_id),
                 "author_id": str(item.author_id),
                 "timestamp": datetime.fromtimestamp(time.time(), tz=_ET).isoformat(),
             }],
@@ -122,14 +135,24 @@ async def _broadcast(item_id: str, action: str) -> None:
 # ── Actions ──────────────────────────────────────────────────────────────────
 
 
+async def _post_or_reopen(bot, item: ReviewItem, text: str) -> None:
+    """Post *text*; if that fails in any way, put the item back to pending."""
+    try:
+        ok = await post_reply(bot, item.channel_id, item.message_id, text)
+    except Exception as exc:
+        logger.error("Posting review answer for %s raised: %s", item.id, exc)
+        ok = False
+    if not ok:
+        review_queue.reopen(item.id)
+        raise RuntimeError("could not post the answer to Discord")
+
+
 async def approve(bot, item_id: str, source: str = "owner_review") -> ReviewItem | None:
     """Post the draft as-is. Returns None if the item is gone or already handled."""
     item = review_queue.approve(item_id)
     if item is None:
         return None
-    if not await post_reply(bot, item.channel_id, item.message_id, item.final_answer):
-        review_queue.reopen(item_id)
-        raise RuntimeError("could not post the answer to Discord")
+    await _post_or_reopen(bot, item, item.final_answer)
     await learn_qa(item, item.final_answer, source)
     await _broadcast(item_id, "approved")
     return item
@@ -143,9 +166,7 @@ async def edit(bot, item_id: str, answer: str, source: str = "owner_review") -> 
     item = review_queue.edit(item_id, answer)
     if item is None:
         return None
-    if not await post_reply(bot, item.channel_id, item.message_id, answer):
-        review_queue.reopen(item_id)
-        raise RuntimeError("could not post the answer to Discord")
+    await _post_or_reopen(bot, item, answer)
     await learn_qa(item, answer, source)
     from bot.review import _store_negative_sample
     _store_negative_sample(item.question, item.draft_answer)
@@ -177,10 +198,17 @@ def fallback_kind(item: ReviewItem, min_confidence: int = REVIEW_FALLBACK_MIN_CO
 
     The draft is only posted when it is reasonably confident and nothing marks
     it as risky: signal questions, signal-like answers and guardrail hits get a
-    holding reply instead.
+    holding reply instead, as do items without a recorded routing reason.
     """
     reason = (item.reason or "").lower()
+    if not reason:
+        # Queued before reasons were recorded: we cannot tell why it was
+        # forwarded, so never post its draft.
+        return "holding"
     if not (item.draft_answer or "").strip():
+        return "holding"
+    from bot.guardrails import detect_high_risk_signals
+    if detect_high_risk_signals(item.question, item.draft_answer):
         return "holding"
     if is_signal_query(item.question) or is_signal_query(item.draft_answer):
         return "holding"
@@ -191,12 +219,41 @@ def fallback_kind(item: ReviewItem, min_confidence: int = REVIEW_FALLBACK_MIN_CO
     return "auto_posted"
 
 
+async def owner_already_replied(bot, item: ReviewItem) -> bool:
+    """True if the owner answered in the channel: a reply to the question, or a
+    message that @mentions the asker, posted after it."""
+    try:
+        channel = await resolve_channel(bot, item.channel_id)
+        if channel is None:
+            return False
+        async for msg in channel.history(
+            after=discord.Object(id=item.message_id), limit=100, oldest_first=True,
+        ):
+            if msg.author.bot or msg.author.id != OWNER_USER_ID:
+                continue
+            ref = msg.reference
+            if ref is not None and ref.message_id == item.message_id:
+                return True
+            if any(getattr(u, "id", None) == item.author_id for u in msg.mentions):
+                return True
+    except Exception as exc:
+        logger.debug("Owner-reply check for %s failed: %s", item.id, exc)
+    return False
+
+
 async def run_fallbacks(bot, now: float | None = None) -> int:
     """Post fallbacks for pending reviews older than REVIEW_FALLBACK_MINUTES."""
     if not REVIEW_FALLBACK_ENABLED:
         return 0
+    now = now if now is not None else time.time()
     done = 0
     for item in review_queue.due_for_fallback(REVIEW_FALLBACK_MINUTES * 60, now):
+        if now - item.created_at > REVIEW_FALLBACK_MAX_AGE_HOURS * 3600:
+            continue  # too late to be useful; leave it for the digest / expiry
+        if await owner_already_replied(bot, item):
+            review_queue.resolve_by_message_id(item.message_id, "owner_answered")
+            logger.info("Review item %s: owner already replied in channel", item.id)
+            continue
         kind = fallback_kind(item)
         if kind == "auto_posted":
             text = f"{REVIEW_FALLBACK_AI_LABEL}\n{item.draft_answer}"
@@ -205,7 +262,12 @@ async def run_fallbacks(bot, now: float | None = None) -> int:
         # Claim first so a concurrent owner action cannot double-post.
         if review_queue.mark_fallback(item.id, kind, final_answer=text) is None:
             continue
-        if not await post_reply(bot, item.channel_id, item.message_id, text):
+        try:
+            ok = await post_reply(bot, item.channel_id, item.message_id, text)
+        except Exception as exc:
+            logger.error("Fallback post for %s raised: %s", item.id, exc)
+            ok = False
+        if not ok:
             review_queue.undo_fallback(item.id)  # retry on the next tick
             continue
         done += 1
@@ -234,6 +296,7 @@ _HANDLED_TEXT = {
     "rejected": "已拒绝",
     "expired": "已过期",
     "auto_posted": "超时未审核，已由 AI 自动回复",
+    "owner_answered": "你已经在频道里回复过了",
 }
 
 
@@ -266,13 +329,54 @@ class ReviewEditModal(discord.ui.Modal, title="修改回答"):
                 _handled_message(review_queue.get(self.item_id)), ephemeral=True,
             )
             return
-        await _mark_dm_done(interaction, "✏️ **已修改并发布。**")
+        await _mark_dm_done(interaction, "✏️ **已修改并发布。**", self.item_id)
 
 
-async def _mark_dm_done(interaction: discord.Interaction, text: str) -> None:
-    """Replace the review DM's buttons with a status line, if this was a button DM."""
+def _other_item_buttons(message, item_id: str) -> list[tuple[str, str, str, int]]:
+    """Review buttons on *message* that belong to other items: (action, id, label, row)."""
+    found: list[tuple[str, str, str, int]] = []
+    for row, action_row in enumerate(getattr(message, "components", None) or []):
+        for comp in getattr(action_row, "children", []) or []:
+            custom_id = getattr(comp, "custom_id", None) or ""
+            m = ReviewButton.__discord_ui_compiled_template__.fullmatch(custom_id)
+            if m and m["item_id"] != item_id:
+                found.append((m["action"], m["item_id"], comp.label or "", row))
+    return found
+
+
+def _item_number(message, item_id: str) -> str:
+    """The "N" prefix of this item's buttons in a digest message, if any."""
+    for action_row in getattr(message, "components", None) or []:
+        for comp in getattr(action_row, "children", []) or []:
+            if (getattr(comp, "custom_id", "") or "").endswith(f":{item_id}"):
+                head = (comp.label or "").split(" ", 1)[0]
+                return head if head.isdigit() else ""
+    return ""
+
+
+async def _mark_dm_done(interaction: discord.Interaction, text: str, item_id: str) -> None:
+    """Update the review DM after an action.
+
+    A single-item review DM is replaced by the status line. In a digest
+    message only this item's buttons are removed and a status line is added,
+    so the other items stay reviewable.
+    """
+    message = getattr(interaction, "message", None)
+    others = _other_item_buttons(message, item_id) if message is not None else []
     try:
-        await interaction.edit_original_response(content=text, view=None)
+        if not others:
+            await interaction.edit_original_response(content=text, view=None)
+            return
+        view = discord.ui.View(timeout=None)
+        for action, other_id, label, row in others:
+            button = ReviewButton(action, other_id)
+            button.item.label = label
+            button.item.row = row
+            view.add_item(button)
+        number = _item_number(message, item_id)
+        status = f"\n{number}. {text}" if number else f"\n{text}"
+        content = (message.content or "")[: DISCORD_MAX_LENGTH - len(status)] + status
+        await interaction.edit_original_response(content=content, view=view)
     except Exception as exc:
         logger.debug("Could not update review DM: %s", exc)
 
@@ -327,7 +431,7 @@ class ReviewButton(
                 _handled_message(review_queue.get(self.item_id)), ephemeral=True,
             )
             return
-        await _mark_dm_done(interaction, done_text)
+        await _mark_dm_done(interaction, done_text, self.item_id)
 
 
 def build_review_view(item_id: str) -> discord.ui.View:
@@ -357,29 +461,46 @@ def digest_due(now: datetime) -> bool:
     return local.hour >= REVIEW_DIGEST_HOUR_ET and _load_digest_day() != local.date().isoformat()
 
 
+_DIGEST_MESSAGE_BUDGET = 1900  # leave room under Discord's 2000 for status lines
+
+
+def _digest_entry(n: int, item: ReviewItem) -> str:
+    note = "（已回复“已转给频道主”）" if item.fallback == "holding" else ""
+    question = (item.question or "(图片)").replace("\n", " ")[:120]
+    draft = (item.draft_answer or "").replace("\n", " ")[:160]
+    link = f" [原消息](<{item.jump_url}>)" if item.jump_url else ""
+    return (
+        f"**{n}.** #{item.channel_name} · {item.author_name[:32]}{note}{link}\n"
+        f"问：{question}\n草稿（{item.confidence}/10）：{draft}"
+    )
+
+
 def build_digest_messages(items: list[ReviewItem]) -> list[tuple[str, discord.ui.View]]:
-    """Group pending items into DM messages of up to five, each with a button row."""
+    """Pack pending items into DM messages: at most five (one button row each)
+    and at most ~1900 characters per message, so no item is cut off."""
     messages: list[tuple[str, discord.ui.View]] = []
-    items = items[:_DIGEST_MAX_ITEMS]
-    for start in range(0, len(items), 5):
-        chunk = items[start:start + 5]
-        lines: list[str] = []
-        view = discord.ui.View(timeout=None)
-        for n, item in enumerate(chunk, start + 1):
-            note = "（已回复“已转给频道主”）" if item.fallback == "holding" else ""
-            question = (item.question or "(图片)").replace("\n", " ")[:150]
-            draft = (item.draft_answer or "").replace("\n", " ")[:200]
-            link = f" [原消息](<{item.jump_url}>)" if item.jump_url else ""
-            lines.append(
-                f"**{n}.** #{item.channel_name} · {item.author_name}{note}{link}\n"
-                f"问：{question}\n草稿（{item.confidence}/10）：{draft}"
-            )
-            for action in ("approve", "edit", "reject"):
-                button = ReviewButton(action, item.id)
-                button.item.label = f"{n} {button.item.label}"
-                button.item.row = n - start - 1
-                view.add_item(button)
-        messages.append(("\n\n".join(lines), view))
+    lines: list[str] = []
+    view = discord.ui.View(timeout=None)
+
+    def _flush() -> None:
+        nonlocal lines, view
+        if lines:
+            messages.append(("\n\n".join(lines), view))
+        lines, view = [], discord.ui.View(timeout=None)
+
+    for n, item in enumerate(items[:_DIGEST_MAX_ITEMS], 1):
+        entry = _digest_entry(n, item)[:_DIGEST_MESSAGE_BUDGET]
+        size = sum(len(x) + 2 for x in lines) + len(entry)
+        if len(lines) == 5 or (lines and size > _DIGEST_MESSAGE_BUDGET):
+            _flush()
+        row = len(lines)
+        lines.append(entry)
+        for action in ("approve", "edit", "reject"):
+            button = ReviewButton(action, item.id)
+            button.item.label = f"{n} {button.item.label}"
+            button.item.row = row
+            view.add_item(button)
+    _flush()
     return messages
 
 

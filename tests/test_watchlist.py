@@ -196,3 +196,24 @@ class TestCommands:
         assert "NVDA" in interaction.response.send_message.call_args.args[0]
         await cog.unwatch.callback(cog, _interaction(), "nvda")
         assert store.tickers_for(1) == []
+
+
+class TestSignalDetectionBroadened:
+    @pytest.mark.parametrize("text", [
+        "NVDA在118接了一些，目标130",
+        "TSLA 空了 250",
+        "我long了NVDA",
+        "QQQ 这里抄底",
+    ])
+    def test_trade_calls_are_signals(self, text):
+        assert wl.is_signal_post(text)
+
+    def test_free_tier_excerpt_has_prices_redacted(self):
+        text = wl.build_alert(["NVDA"], "NVDA 突破 130 后看 140 一带", "g", "",
+                              signal=False, premium=False)
+        assert "130" not in text and "140" not in text
+
+    def test_premium_keeps_prices(self):
+        text = wl.build_alert(["NVDA"], "NVDA 突破 130 后看 140 一带", "g", "",
+                              signal=False, premium=True)
+        assert "130" in text

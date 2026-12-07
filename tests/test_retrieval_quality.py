@@ -224,3 +224,40 @@ class TestCitations:
         chunks = [{"metadata": {"channel_id": "11", "message_id": "22"}}]
         assert rag.format_citations(chunks, guild_id=None) == ""
         assert rag.format_citations([{"metadata": {}}], guild_id=1) == ""
+
+
+class TestWholeWordKeywords:
+    def test_contains_term(self):
+        from bot.tickers import contains_term
+        assert contains_term("做es 30min", "es")
+        assert contains_term("ES, NQ", "es")
+        assert not contains_term("yes it times", "es")
+        assert contains_term("英伟达财报", "英伟达")
+
+    @pytest.mark.asyncio
+    async def test_substring_hits_are_dropped(self):
+        query = [1.0, 0.0, 0.0, 0.0]
+        docs = [
+            ("a", "yes this trades well", [0.6, 0.8, 0.0, 0.0], {"type": "standalone"}),
+            ("b", "做es 看 1h 信号", [0.6, 0.8, 0.0, 0.01], {"type": "standalone"}),
+        ]
+        col = _collection(docs)
+        with patch.object(rag, "FEATURE_HYBRID_SEARCH", True), \
+             patch.object(rag, "FEATURE_RECENCY_RERANK", False):
+            items = await rag.retrieve_context(
+                f"ES 怎么做 {uuid.uuid4()}", col, _embedding_client(query),
+                top_k=5, max_distance=0.3,
+            )
+        texts = [i["text"] for i in items]
+        assert any("做es" in t for t in texts)
+        assert all("yes" not in t for t in texts)
+
+
+class TestCitationSources:
+    def test_review_learned_pairs_are_not_cited(self):
+        chunks = [
+            {"metadata": {"channel_id": "11", "message_id": "22", "source": "owner_review"}},
+            {"metadata": {"channel_id": "11", "message_id": "33", "source": "discord_live"}},
+        ]
+        line = rag.format_citations(chunks, guild_id=99, max_items=2)
+        assert "/22" not in line and "/33" in line

@@ -85,9 +85,15 @@ class TestRunCase:
                 "expect_route": "auto_reply", "answer_must_include": ["EMA13"]}
         retrieved = [{"text": "EMA13 可以当支撑", "distance": 0.2, "metadata": {}}]
         with patch("bot.rag.retrieve_context", AsyncMock(return_value=retrieved)), \
-             patch("bot.rag.generate_answer", AsyncMock(return_value=("看 EMA13 支撑", 8))):
+             patch("bot.rag.generate_answer_with_stats", AsyncMock(return_value=("看 EMA13 支撑", 8, 0))):
             r = await ev.run_case(case, collection=object(), openai_client=object(), generate=True)
         assert r["route"] == "auto_reply"
         assert r["checks"] == {"retrieval_hit": True, "route": True, "must_include": True,
                                "no_price_leak": True}
         assert r["passed"] is True
+
+
+class TestPriceLeakUsesRawCount:
+    def test_redactions_count_fails_check_even_if_answer_clean(self):
+        checks = ev.score_case({"question": "q"}, answer="关键位附近", price_redactions=2)
+        assert checks["no_price_leak"] is False

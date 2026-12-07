@@ -163,10 +163,11 @@ class GapLessonCog(commands.Cog):
         state = load_state(self.state_path)
         if not lesson_due(now, state):
             return 0
+        # Mark the week first so a failure part-way never re-sends the batch.
         state["last_week"] = week_key(now)
+        save_state(state, self.state_path)
         questions = pick_questions(state, GAP_LESSON_COUNT, now.timestamp())
         if not questions:
-            save_state(state, self.state_path)
             logger.info("Gap lesson: no open questions this week")
             return 0
 
@@ -179,14 +180,18 @@ class GapLessonCog(commands.Cog):
         sent = 0
         for n, item in enumerate(questions, 1):
             times = f"（被问了 {item['count']} 次）" if item.get("count", 1) > 1 else ""
-            msg = await owner.send(f"**补课 {n}/{len(questions)}**{times}\n{item['question']}")
+            try:
+                msg = await owner.send(f"**补课 {n}/{len(questions)}**{times}\n{item['question']}")
+            except Exception as exc:
+                logger.warning("Gap lesson: failed to send question %d: %s", n, exc)
+                continue
             state["requests"][str(msg.id)] = {
                 "question": item["question"],
                 "sent_at": now.timestamp(),
                 "answered": False,
             }
+            save_state(state, self.state_path)  # so replies to it are recognized
             sent += 1
-        save_state(state, self.state_path)
         logger.info("Gap lesson: sent %d question(s)", sent)
         return sent
 

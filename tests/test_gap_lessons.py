@@ -162,3 +162,23 @@ class TestOwnerAnswer:
             await cog.on_message(msg)
         cog.collection.upsert.assert_not_awaited()
         assert "没听清" in msg.reply.call_args.args[0]
+
+
+@pytest.mark.asyncio
+class TestPartialSendFailure:
+    async def test_failed_question_does_not_resend_batch(self):
+        record_gap_question("问题一", "x")
+        record_gap_question("问题二", "x")
+        cog, owner = _cog()
+        calls = {"n": 0}
+
+        async def flaky(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:  # first question fails
+                raise RuntimeError("discord hiccup")
+            return SimpleNamespace(id=5000 + calls["n"])
+
+        owner.send = AsyncMock(side_effect=flaky)
+        assert await cog.send_weekly_lesson(SUNDAY_EVENING) == 1
+        assert len(gl.load_state()["requests"]) == 1
+        assert await cog.send_weekly_lesson(SUNDAY_EVENING) == 0  # not re-sent
