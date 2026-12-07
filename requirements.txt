@@ -22,6 +22,9 @@ yt-dlp[default]==2026.8.19
 imageio-ffmpeg==0.6.0
 python-multipart==0.0.32
 tzdata==2026.4
+# Backtest scripts + test suite (scripts/backtest_*.py import pandas;
+# the bot itself does not). Pinned to the version the suite runs against.
+pandas==3.0.6
 # Docs tooling (md2pdf.py)
 markdown==3.11
 fpdf2==2.8.8
