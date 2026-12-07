@@ -32,6 +32,7 @@ biZSCol   = input.color(color.new(color.blue, 85), "", group = grpZS, inline = "
 showSegZS = input.bool(true, "线段中枢（本级别）", group = grpZS, inline = "sz")
 segZSCol  = input.color(color.new(color.purple, 80), "", group = grpZS, inline = "sz")
 showHiZS  = input.bool(true, "中枢扩展 → 高级别中枢", group = grpZS)
+showZSText = input.bool(true, "中枢小字标注（级别 / 区间 / 关系）", group = grpZS)
 
 grpSig     = "背驰 / 买卖点"
 sigLevel   = input.string("笔", "买卖点级别", options = ["笔", "线段", "两者"], group = grpSig)
@@ -338,7 +339,10 @@ method hiZS(Level L, array<Pt> z, int idx) =>
             L.hb.set_top(math.max(L.hb.get_top(), top))
             L.hb.set_bottom(math.min(L.hb.get_bottom(), bot))
         else
-            L.hb := box.new(z.get(a.i0).b, top, rb, bot, border_color = color.new(L.col, 0), border_width = 1, border_style = line.style_dashed, bgcolor = color.new(color.yellow, 92), text = L.tag + "中枢扩展·高级别", text_size = size.tiny, text_color = color.gray, text_valign = text.align_top)
+            L.hb := box.new(z.get(a.i0).b, top, rb, bot, border_color = color.new(L.col, 0), border_width = 1, border_style = line.style_dashed, bgcolor = color.new(color.yellow, 92), text_size = size.tiny, text_color = color.new(#8a6d00, 0), text_halign = text.align_left, text_valign = text.align_top)
+        // 小字标注：高级别中枢及其区间
+        if showZSText
+            L.hb.set_text(L.tag + "中枢扩展→高级别中枢 " + str.tostring(L.hb.get_bottom(), format.mintick) + "–" + str.tostring(L.hb.get_top(), format.mintick))
         L.hbLast := idx
     L
 
@@ -347,16 +351,18 @@ method drawZS(Level L, array<Pt> z, ZS c, int idx) =>
         int lb = z.get(c.i0).b
         int rb = z.get(c.i1 + 1).b
         if na(c.bx)
-            c.bx := box.new(lb, c.zg, rb, c.zd, border_color = color.new(L.col, 30), border_width = 1, bgcolor = L.col)
+            c.bx := box.new(lb, c.zg, rb, c.zd, border_color = color.new(L.col, 30), border_width = 1, bgcolor = L.col, text_size = size.tiny, text_color = color.new(color.gray, 0), text_halign = text.align_left, text_valign = text.align_bottom)
         else
             c.bx.set_lefttop(lb, c.zg)
             c.bx.set_rightbottom(rb, c.zd)
         if c.cnt >= 9
             // 中枢延伸达 9 段：升级为高一级别（第33课）
             c.bx.set_border_width(2)
-            c.bx.set_text(L.tag + "中枢≥9段·升级")
-            c.bx.set_text_size(size.tiny)
-            c.bx.set_text_color(color.gray)
+        if showZSText
+            // 小字标注：级别、区间、与前一中枢的关系、段数
+            string relTxt = c.rel == 1 ? "↑上涨" : c.rel == -1 ? "↓下跌" : idx == 0 ? "首个" : "扩展"
+            string upTxt = c.cnt >= 9 ? " ≥9段升级" : " " + str.tostring(c.cnt) + "段"
+            c.bx.set_text(L.tag + "中枢 " + str.tostring(c.zd, format.mintick) + "–" + str.tostring(c.zg, format.mintick) + " " + relTxt + upTxt)
     if c.rel == 0
         L.hiZS(z, idx)
     L
