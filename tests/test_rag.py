@@ -208,13 +208,14 @@ class TestNegativeGuidanceCache:
         import bot.rag as rag_module
         from bot.rag import _build_negative_guidance
 
-        # Set cache to expired time
+        # Set cache to never-built state
         rag_module._negative_cache = "old cached value"
-        rag_module._negative_cache_time = 0.0  # ancient timestamp
+        rag_module._negative_cache_time = None  # never built
 
         result = _build_negative_guidance()
         # Should have refreshed (may or may not equal old value,
         # but cache_time should be updated)
+        assert rag_module._negative_cache_time is not None
         assert rag_module._negative_cache_time > 0.0
 
 

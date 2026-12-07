@@ -71,7 +71,9 @@ def _load_style_guidelines() -> str:
 
 
 _negative_cache: str | None = None
-_negative_cache_time: float = 0.0
+# None = never built. A 0.0 sentinel would compare against time.monotonic(),
+# which counts from boot, and look "fresh" on a recently booted machine.
+_negative_cache_time: float | None = None
 _NEGATIVE_CACHE_TTL: float = 120.0  # 2 minutes
 
 
@@ -82,7 +84,11 @@ def _build_negative_guidance() -> str:
     """
     global _negative_cache, _negative_cache_time
     now = time.monotonic()
-    if _negative_cache is not None and (now - _negative_cache_time) < _NEGATIVE_CACHE_TTL:
+    if (
+        _negative_cache is not None
+        and _negative_cache_time is not None
+        and (now - _negative_cache_time) < _NEGATIVE_CACHE_TTL
+    ):
         return _negative_cache
 
     from bot.review import load_negative_samples
