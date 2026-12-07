@@ -306,6 +306,7 @@ class Level:
         div_mode: str = "area_or_dif",
         need3: bool = False,
         zero_axis: bool = False,
+        small_ratio: float = 0.5,
     ):
         # strict=True：前后中枢 [DD,GG] 都不重叠才算趋势（第20课 中枢中心定理二）；
         #       False：[ZD,ZG] 不重叠即可（宽松，常见于缠论软件），此时遇到 [DD,GG] 重叠会在1买上注明
@@ -319,6 +320,8 @@ class Level:
         self.need3 = need3  # 第37课：c 段必须包含对 B 中枢的第三类买卖点
         self.zero_axis = zero_axis  # 第15、24课：B 中枢把黄白线拉回 0 轴附近，一买在 0 轴下形成
         self.pan_bei = pan_bei
+        # 小转大：创新低后的第一笔反弹至少收回最后一段下跌的比例才算次级别已转折；1.0 = 必须越过那一段的起点
+        self.small_ratio = small_ratio
         self.zss: List[ZS] = []
         self.next_move = 0
         # 中枢的第一段须与进入它的走势反向：下跌中的中枢从向上那段开始（第18、20课）
@@ -568,7 +571,8 @@ class Level:
             and p0 >= 1
             and m + 1 == p0 + 2
             and s * P.p < s * z[p0].p
-            and -s * z[p0 + 1].p > -s * z[p0 - 1].p  # 反弹已越过最后一段下跌的起点
+            # 反弹收回最后一段下跌的比例（默认一半）；比例为 1 时即要求越过最后一段下跌的起点
+            and abs(z[p0 + 1].p - z[p0].p) >= self.small_ratio * abs(z[p0 - 1].p - z[p0].p)
         )
         if small2:
             prev1 = p0
@@ -796,12 +800,13 @@ def analyze(
     div_mode: str = "area_or_dif",
     need3: bool = False,
     zero_axis: bool = False,
+    small_ratio: float = 0.5,
 ) -> ChanResult:
     """逐根K线运行，与 Pine 指标的计算顺序一致（不使用未来数据）"""
     area = macd_area_fn(close)
     eng = BiEngine(min_gap)
     seg = SegmentBuilder()
-    opts = dict(strict=strict, div_mode=div_mode, need3=need3, zero_axis=zero_axis)
+    opts = dict(strict=strict, div_mode=div_mode, need3=need3, zero_axis=zero_axis, small_ratio=small_ratio)
     lb = Level("笔", area, **opts)
     ls = Level("段", area, **opts)
     lh = Level("高", area, **opts)

@@ -198,3 +198,11 @@ def test_upgraded_center_third_class():
                 else:
                     assert s.price < zd and s.stop == pytest.approx(zd, abs=0.01)
     assert seen
+
+
+def test_small_to_big_ratio_only_adds_points():
+    h, l, c = chan.synthetic(6000, seed=3)
+    pick = lambda r: {(s.level, s.bar) for s in r.signals if s.kind.startswith("小转大")}
+    strict = pick(chan.analyze(h, l, c, small_ratio=1.0))
+    loose = pick(chan.analyze(h, l, c, small_ratio=0.5))
+    assert strict and strict <= loose
