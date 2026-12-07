@@ -40,16 +40,24 @@ _EXCERPT_CHARS = 300
 _FULL_CHARS = 1500
 
 # Wording that makes an owner post a trade signal (gated for free members).
+# Deliberately broad: a false positive only turns a view into a teaser.
+# English words use ASCII-only boundaries because Python's \b treats CJK
+# characters as word characters ("我long了" must match).
 _SIGNAL_POST_PATTERN = re.compile(
-    r"(买入|卖出|进场|入场|开仓|平仓|建仓|加仓|减仓|止损|止盈|做多|做空|多单|空单|"
-    r"信号|信號|\bbuy\b|\bsell\b|\blong\b|\bshort\b|\bentry\b|\bstop\b)",
+    r"(买|卖|进场|入场|开仓|平仓|建仓|加仓|减仓|止损|止盈|做多|做空|多单|空单|"
+    r"空了|多了|接了|接一|抄底|上车|下车|出货|跑了|清仓|目标|"
+    r"信号|信號|仓位|点位)"
+    r"|(?<![A-Za-z])(buy|sell|long|short|entry|stop|target|calls?|puts?)(?![A-Za-z])",
     re.IGNORECASE,
 )
 
 
 def is_signal_post(text: str) -> bool:
     """True if an owner post reads like a trade signal."""
-    return bool(text) and bool(_SIGNAL_POST_PATTERN.search(text))
+    if not text:
+        return False
+    from bot.confidence import is_signal_query
+    return bool(_SIGNAL_POST_PATTERN.search(text)) or is_signal_query(text)
 
 
 class Watchlist:
@@ -146,6 +154,10 @@ def build_alert(
 
     limit = _FULL_CHARS if signal else _EXCERPT_CHARS
     body = text.strip()
+    if not premium:
+        # Free members never get concrete price levels, whatever the post type.
+        from bot.rag import _redact_price_levels
+        body, _ = _redact_price_levels(body)
     if len(body) > limit:
         body = body[:limit].rstrip() + "…"
     quoted = "\n".join(f"> {line}" for line in body.splitlines() if line.strip())

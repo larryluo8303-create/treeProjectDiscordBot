@@ -503,6 +503,17 @@ class MessageListener(commands.Cog):
                 self._last_seen[effective_channel] = message.id
                 self._last_seen_dirty = True
 
+        # The owner answering a forwarded question in the channel closes its
+        # review, so the timeout fallback does not post under it later.
+        if (
+            not message.author.bot
+            and message.author.id == OWNER_USER_ID
+            and message.guild is not None
+            and message.reference is not None
+            and message.reference.message_id
+        ):
+            self._resolve_review_answered_by_owner(message.reference.message_id)
+
         # Auto-learn from owner's new posts — but if the owner @mentions the bot,
         # treat it as a query (skip learning, fall through to the normal reply path).
         # Skip promo source channel to avoid learning promo content into KB.
@@ -565,6 +576,16 @@ class MessageListener(commands.Cog):
         if not is_vip and self._is_rate_limited(message.author.id):
             return
         await self._queue.put(message)
+
+    @staticmethod
+    def _resolve_review_answered_by_owner(question_message_id: int) -> None:
+        try:
+            from bot.review_queue import review_queue
+            item = review_queue.resolve_by_message_id(question_message_id, "owner_answered")
+            if item is not None:
+                logger.info("Review item %s closed: owner replied in channel", item.id)
+        except Exception as exc:
+            logger.debug("Could not resolve review for %s: %s", question_message_id, exc)
 
     async def _learn_owner_message(self, message: discord.Message) -> None:
         """Embed and store the owner's new message into ChromaDB."""

@@ -117,3 +117,17 @@ def search_terms_for(ticker: str) -> list[str]:
         terms.append(ticker.lower())  # owner posts often write "es", "qqq"
     terms.extend(alias for alias, t in ALIASES.items() if t == ticker)
     return terms
+
+
+def contains_term(text: str, term: str) -> bool:
+    """True if *term* occurs in *text*; ASCII terms must be whole words.
+
+    "ES" matches "做es 30min" and "ES," but not "yes" or "times". Chinese
+    aliases are matched as plain substrings.
+    """
+    if not text or not term:
+        return False
+    if term.isascii():
+        pattern = rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])"
+        return re.search(pattern, text, re.IGNORECASE) is not None
+    return term in text

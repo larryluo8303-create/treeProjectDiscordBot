@@ -572,6 +572,8 @@ def _env_bool(key: str, default: str) -> bool:
 REVIEW_FALLBACK_ENABLED: bool = _env_bool("REVIEW_FALLBACK_ENABLED", "true")
 REVIEW_FALLBACK_MINUTES: float = float(os.getenv("REVIEW_FALLBACK_MINUTES", "30"))
 REVIEW_FALLBACK_MIN_CONFIDENCE: int = int(os.getenv("REVIEW_FALLBACK_MIN_CONFIDENCE", "5"))
+# Questions older than this get no fallback (a reply hours later is not useful).
+REVIEW_FALLBACK_MAX_AGE_HOURS: float = float(os.getenv("REVIEW_FALLBACK_MAX_AGE_HOURS", "6"))
 REVIEW_FALLBACK_AI_LABEL: str = os.getenv(
     "REVIEW_FALLBACK_AI_LABEL", "🤖 AI 回答（频道主暂未审核，仅供参考）"
 )

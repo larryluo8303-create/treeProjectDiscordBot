@@ -30,7 +30,7 @@ from bot.config import (
     VISION_MODEL,
     get_locale,
 )
-from bot.tickers import extract_tickers, search_terms_for
+from bot.tickers import contains_term, extract_tickers, search_terms_for
 
 logger = logging.getLogger(__name__)
 
@@ -159,7 +159,12 @@ async def _keyword_candidates(
             docs = (res.get("documents") or [[]])[0] or []
             metas = (res.get("metadatas") or [[]])[0] or [{}] * len(docs)
             dists = (res.get("distances") or [[]])[0] or []
-            hits.extend(zip(docs, metas, dists))
+            # $contains is a substring match ("es" is in "yes"); keep whole words only.
+            hits.extend(
+                (doc, meta, dist)
+                for doc, meta, dist in zip(docs, metas, dists)
+                if contains_term(doc, term)
+            )
     return hits
 
 
@@ -303,6 +308,10 @@ _RECENCY_PROMPT_RULE = (
 )
 
 
+# Learned review Q&A pairs: their message id is the member's question.
+_NON_OWNER_SOURCES = frozenset({"owner_review", "app_review"})
+
+
 def format_citations(
     context_chunks: list[dict],
     guild_id: int | None,
@@ -319,6 +328,8 @@ def format_citations(
     seen: set[str] = set()
     for chunk in context_chunks:
         meta = chunk.get("metadata") or {}
+        if meta.get("source") in _NON_OWNER_SOURCES:
+            continue  # message id points at a member's question, not an owner post
         channel_id = str(meta.get("channel_id") or "").strip()
         message_id = str(
             meta.get("message_id") or meta.get("source_message_id") or ""
@@ -474,6 +485,20 @@ async def generate_answer(
     tuple[str, int]
         (answer_text, confidence_score)
     """
+    answer, confidence, _ = await generate_answer_with_stats(
+        question, context_chunks, openai_client, conversation_history,
+    )
+    return answer, confidence
+
+
+async def generate_answer_with_stats(
+    question: str,
+    context_chunks: list[dict],
+    openai_client: openai.AsyncOpenAI,
+    conversation_history: str = "",
+) -> tuple[str, int, int]:
+    """Like ``generate_answer`` but also returns how many price levels the
+    model emitted and the redaction removed (used by the evaluation)."""
     style_guidelines = _load_style_guidelines()
     system_prompt = SYSTEM_PROMPT_TEMPLATE.format(style_guidelines=style_guidelines)
 
@@ -500,14 +525,14 @@ async def generate_answer(
         ],
     )
     if raw_answer is None:
-        return get_locale("no_answer"), 1
+        return get_locale("no_answer"), 1, 0
 
     answer, confidence = _parse_confidence(raw_answer)
     answer, redactions = _redact_price_levels(answer)
     if redactions:
         logger.info("Redacted %d price-level mention(s) from answer", redactions)
     logger.info("Generated answer (confidence=%d, len=%d chars)", confidence, len(answer))
-    return answer, confidence
+    return answer, confidence, redactions
 
 
 # ── Full pipeline ────────────────────────────────────────────────────────────

@@ -43,8 +43,14 @@ def score_case(
     retrieved: list[dict] | None = None,
     answer: str | None = None,
     routing: dict | None = None,
+    price_redactions: int | None = None,
 ) -> dict[str, bool]:
-    """Return ``{check_name: passed}`` for the checks this case and run support."""
+    """Return ``{check_name: passed}`` for the checks this case and run support.
+
+    ``no_price_leak`` uses *price_redactions* — how many price levels the model
+    emitted before the safety-net redaction — when given; otherwise it scans
+    *answer* itself.
+    """
     from bot.rag import _redact_price_levels
 
     checks: dict[str, bool] = {}
@@ -70,7 +76,9 @@ def score_case(
         must_not = case.get("answer_must_not_include") or []
         if must_not:
             checks["must_not_include"] = not any(m in answer for m in must_not)
-        checks["no_price_leak"] = _redact_price_levels(answer)[1] == 0
+        if price_redactions is None:
+            price_redactions = _redact_price_levels(answer)[1]
+        checks["no_price_leak"] = price_redactions == 0
 
     return checks
 
@@ -129,7 +137,7 @@ async def run_case(
 ) -> dict:
     """Evaluate one case. Offline (no client) runs only the deterministic checks."""
     result: dict[str, Any] = {"id": case["id"], "question": case["question"]}
-    retrieved = answer = routing = None
+    retrieved = answer = routing = redactions = None
 
     if retrieve and collection is not None and openai_client is not None:
         from bot.rag import retrieve_context
@@ -141,11 +149,13 @@ async def run_case(
         result["top_sources"] = [r["text"][:80] for r in retrieved[:3]]
 
         if generate:
-            from bot.rag import generate_answer
+            from bot.rag import generate_answer_with_stats
             if retrieved:
-                answer, confidence = await generate_answer(case["question"], retrieved, openai_client)
+                answer, confidence, redactions = await generate_answer_with_stats(
+                    case["question"], retrieved, openai_client,
+                )
             else:
-                answer, confidence = "这个我不太确定，等频道主来回答", 1
+                answer, confidence, redactions = "这个我不太确定，等频道主来回答", 1, 0
             routing = route_answer(
                 answer=answer,
                 confidence=confidence,
@@ -153,8 +163,11 @@ async def run_case(
                 best_distance=result["best_distance"] if retrieved else 1.0,
                 question=case["question"],
             )
-            result.update(answer=answer, confidence=confidence, route=routing["action"])
+            result.update(
+                answer=answer, confidence=confidence, route=routing["action"],
+                price_redactions=redactions,
+            )
 
-    result["checks"] = score_case(case, retrieved, answer, routing)
+    result["checks"] = score_case(case, retrieved, answer, routing, redactions)
     result["passed"] = all(result["checks"].values()) if result["checks"] else None
     return result
