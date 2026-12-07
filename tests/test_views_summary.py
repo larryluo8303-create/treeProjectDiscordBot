@@ -1,6 +1,6 @@
 """Tests for /views helpers."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
@@ -284,11 +284,16 @@ class TestGatherCurrentPrivateThread:
         thread.guild = None
         thread.parent = None
 
+        # Timestamps must fall inside the 24h window relative to *now*; a
+        # hard-coded date silently ages out of the window.
+        now = datetime.now(timezone.utc)
         owner_msg = _msg(owner_id, "建议先观察", 12)
+        owner_msg.created_at = now - timedelta(hours=1)
         other_msg = _msg(222, "还能加仓吗", 11)
+        other_msg.created_at = now - timedelta(hours=2)
 
         async def history(**kwargs):
-            for m in (other_msg, owner_msg):
+            for m in (owner_msg, other_msg):
                 yield m
 
         thread.history = history

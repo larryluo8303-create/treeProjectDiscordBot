@@ -85,7 +85,9 @@ _REPEAT_APP_CHOICES = [
 
 
 def _is_owner(interaction: discord.Interaction) -> bool:
-    return interaction.user.id == OWNER_USER_ID
+    # Fail closed: an unconfigured owner (OWNER_USER_ID defaults to 0) must
+    # never match anyone.
+    return bool(OWNER_USER_ID) and interaction.user.id == OWNER_USER_ID
 
 
 class PromotionCommands(commands.Cog):

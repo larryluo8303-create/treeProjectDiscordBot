@@ -8,21 +8,29 @@ from bot.commands import _is_owner, PromotionCommands, BotCommands
 
 
 class TestIsOwner:
-    def test_owner_returns_true(self):
-        from bot.config import OWNER_USER_ID
+    def test_owner_returns_true(self, monkeypatch):
+        monkeypatch.setattr("bot.commands.OWNER_USER_ID", 123456789)
         interaction = MagicMock()
-        interaction.user.id = OWNER_USER_ID
+        interaction.user.id = 123456789
         assert _is_owner(interaction) is True
 
-    def test_non_owner_returns_false(self):
+    def test_non_owner_returns_false(self, monkeypatch):
+        monkeypatch.setattr("bot.commands.OWNER_USER_ID", 123456789)
         interaction = MagicMock()
         interaction.user.id = 999999999
         assert _is_owner(interaction) is False
 
-    def test_zero_id_non_owner(self):
+    def test_zero_id_non_owner(self, monkeypatch):
+        monkeypatch.setattr("bot.commands.OWNER_USER_ID", 123456789)
         interaction = MagicMock()
         interaction.user.id = 0
-        # Owner ID is unlikely 0, so this should be False
+        assert _is_owner(interaction) is False
+
+    def test_unconfigured_owner_matches_nobody(self, monkeypatch):
+        # OWNER_USER_ID defaults to 0 when unset; that must not make id 0 the owner.
+        monkeypatch.setattr("bot.commands.OWNER_USER_ID", 0)
+        interaction = MagicMock()
+        interaction.user.id = 0
         assert _is_owner(interaction) is False
 
 
