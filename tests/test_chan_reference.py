@@ -102,3 +102,18 @@ def test_third_class_signals_carry_reference_center():
         # 买点回抽低点在 ZG 之上，卖点反抽高点在 ZD 之下
         assert s.price > zg if s.kind.endswith("买") else s.price < zd
     assert all(s.note == "" for s in r.signals if "3" not in s.kind)
+
+
+def test_signals_carry_theoretical_stop():
+    h, l, c = chan.synthetic(6000, seed=3)
+    r = chan.analyze(h, l, c)
+    for s in r.signals:
+        buy = s.kind.endswith("买")
+        assert s.stop == s.stop  # 不是 NaN
+        # 止损在买点下方（含等于：1买/盘背买止损就是买点本身）
+        assert s.stop <= s.price if buy else s.stop >= s.price
+        if s.kind in ("1买", "1卖", "盘背买", "盘背卖"):
+            assert s.stop == s.price
+        if s.kind in ("3买", "3卖"):
+            zd, zg = (float(x) for x in s.note.split()[1].split("–"))
+            assert s.stop == pytest.approx(zg if buy else zd, abs=0.01)

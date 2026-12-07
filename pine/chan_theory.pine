@@ -42,6 +42,10 @@ fastLen    = input.int(12, "MACD 快线", group = grpSig, inline = "m")
 slowLen    = input.int(26, "慢线", group = grpSig, inline = "m")
 sigLen     = input.int(9, "信号", group = grpSig, inline = "m")
 
+grpStop     = "理论止损"
+showStop    = input.bool(true, "标记每个买卖点的理论止损位", group = grpStop, tooltip = "1买/1卖、盘背：买卖点本身的极值（再创新低/新高 = 背驰判断失败）。\n2买/类2买：前面1买（或盘背）的极值（2买定义即不破1买）。\n3买：中枢 ZG；3卖：中枢 ZD（回到中枢 = 3买/3卖失败）。\n2/3买：取两者中更近的一个。\n同级别出现反向买卖点后止损线结束（按理论应在卖点离场）。")
+stopOnClose = input.bool(true, "按收盘价确认跌破/升破", group = grpStop, tooltip = "关闭则盘中最低/最高价触及即算触发")
+
 grpTb     = "笔状态表（第91课 表里关系）"
 showTable = input.bool(true, "显示状态表", group = grpTb)
 tfLow     = input.timeframe("15", "次级别周期", group = grpTb)
@@ -63,6 +67,14 @@ f_area(int b1, int b2, bool up) =>
     inRange ? v : na
 
 // ─────────────────────────────── 数据结构 ───────────────────────────────
+// 理论止损线
+type Stop
+    line  ln
+    label lb
+    float p
+    bool  buy
+    string tag
+
 // 合并后的K线
 type KBar
     float h
@@ -118,6 +130,8 @@ type Level
     int       hbLast = -1
     int       sigBar = -1
     bool      sigBuy = false
+    array<Stop> stops            // 仍在生效的理论止损
+    int       stopBar = -1       // 最近一次止损触发的K线
 
 // ─────────────────────────────── 笔：包含 → 分型 → 笔 ───────────────────────────────
 // 新分型 → 更新笔端点（第77课划笔三步）
@@ -449,8 +463,29 @@ method updateZS(Level L, array<Pt> z, int m) =>
             L.searchFrom := s + 1
     L
 
-f_sig(Level L, Pt P, string txt, bool buy, color col, string note = "") =>
+f_sig(Level L, Pt P, string txt, bool buy, color col, string note = "", float stop = na) =>
     label.new(P.b, P.p, L.tag + txt + note, style = buy ? label.style_label_up : label.style_label_down, color = col, textcolor = color.white, size = size.small)
+    if showStop
+        if na(L.stops)
+            L.stops := array.new<Stop>()
+        // 同级别出现反向买卖点：按理论在此离场，原止损线结束（灰色）
+        if L.stops.size() > 0
+            for i = L.stops.size() - 1 to 0
+                Stop o = L.stops.get(i)
+                if o.buy != buy
+                    o.ln.set_x2(bar_index)
+                    o.ln.set_color(color.new(color.gray, 40))
+                    o.lb.set_textcolor(color.new(color.gray, 20))
+                    L.stops.remove(i)
+        if not na(stop)
+            color sc = buy ? color.new(color.red, 15) : color.new(color.green, 15)
+            line ln = line.new(P.b, stop, bar_index, stop, color = sc, style = line.style_dashed, width = 1)
+            label lb = label.new(P.b, stop, L.tag + txt + " 止损 " + str.tostring(stop, format.mintick), style = label.style_label_left, color = color.new(color.white, 100), textcolor = sc, size = size.tiny)
+            L.stops.push(Stop.new(ln, lb, stop, buy, L.tag + txt))
+            // 同时生效的止损过多时，最早的一条结束，避免画面杂乱
+            if L.stops.size() > 12
+                Stop o = L.stops.shift()
+                o.ln.set_color(color.new(color.gray, 40))
     L.sigBar := bar_index
     L.sigBuy := buy
     alert(syminfo.ticker + " " + L.tag + txt + " @ " + str.tostring(P.p, format.mintick), alert.freq_once_per_bar)
@@ -467,6 +502,7 @@ method evalSignals(Level L, array<Pt> z, int m) =>
         int tdir = buy ? -1 : 1
         string txt = ""
         color col = na
+        float stop = na
 
         // ── 第一类：趋势背驰（第24、37课）/ 盘整背驰（第27课）──
         float ext = buy ? c.dd : c.gg
@@ -490,6 +526,7 @@ method evalSignals(Level L, array<Pt> z, int m) =>
                             if cA < bA
                                 txt := buy ? "1买" : "1卖"
                                 col := buy ? color.new(color.lime, 0) : color.new(color.red, 0)
+                                stop := P.p   // 再创新低/新高 → 背驰判断失败
                                 if buy
                                     L.b1 := m + 1
                                     L.b1Lei := false
@@ -504,6 +541,7 @@ method evalSignals(Level L, array<Pt> z, int m) =>
                             if cA < aA
                                 txt := buy ? "盘背买" : "盘背卖"
                                 col := color.new(color.gray, 0)
+                                stop := P.p
                                 // 大级别里盘整背驰构成类第一类买卖点（第27课），其后可出类二类
                                 if buy
                                     L.b1 := m + 1
@@ -531,6 +569,11 @@ method evalSignals(Level L, array<Pt> z, int m) =>
                 bool cross = q * z.get(m - 1).p < q * (buy ? c.zd : c.zg)
                 note := "\n参考 " + str.tostring(c.zd, format.mintick) + "–" + str.tostring(c.zg, format.mintick) + (cross ? " 穿越" : "")
 
+        // 理论止损：2买 → 1买极值；3买 → ZG（3卖 → ZD）；两者重合取更近者
+        if two or three
+            float s2 = two ? z.get(prev1).p : na
+            float s3 = three ? (buy ? c.zg : c.zd) : na
+            stop := two and three ? (buy ? math.max(s2, s3) : math.min(s2, s3)) : two ? s2 : s3
         if two and three
             txt := lei + (buy ? "2/3买" : "2/3卖")
             col := buy ? color.new(color.aqua, 0) : color.new(color.fuchsia, 0)
@@ -542,7 +585,7 @@ method evalSignals(Level L, array<Pt> z, int m) =>
             col := buy ? color.new(color.teal, 0) : color.new(color.maroon, 0)
 
         if txt != ""
-            f_sig(L, P, txt, buy, col, three ? note : "")
+            f_sig(L, P, txt, buy, col, three ? note : "", stop)
     L
 
 // f2：依次处理已完成的次级别走势（z 的最后一个点 lastIdx 必须已确认）
@@ -724,8 +767,28 @@ if showTable and barstate.islast
     table.cell(tb, 0, 7, "当下线段", text_color = tc, text_size = size.small)
     table.cell(tb, 1, 7, segDir, text_color = tc, text_size = size.small)
 
+// ─────────────────────────────── 理论止损：逐K线检查 ───────────────────────────────
+method updStops(Level L) =>
+    if showStop and not na(L.stops) and L.stops.size() > 0
+        for i = L.stops.size() - 1 to 0
+            Stop o = L.stops.get(i)
+            bool hit = o.buy ? (stopOnClose ? close : low) < o.p : (stopOnClose ? close : high) > o.p
+            o.ln.set_x2(bar_index)
+            if hit
+                o.ln.set_style(line.style_solid)
+                o.ln.set_width(2)
+                label.new(bar_index, o.p, "✕止损", style = o.buy ? label.style_label_up : label.style_label_down, color = color.new(color.white, 100), textcolor = o.buy ? color.red : color.green, size = size.tiny)
+                alert(syminfo.ticker + " " + o.tag + " 理论止损触发 @ " + str.tostring(o.p, format.mintick), alert.freq_once_per_bar)
+                L.stopBar := bar_index
+                L.stops.remove(i)
+    L
+
+LB.updStops()
+LS.updStops()
+
 // ─────────────────────────────── 警报 ───────────────────────────────
 bool anyBuy  = (LB.sigBar == bar_index and LB.sigBuy) or (LS.sigBar == bar_index and LS.sigBuy)
 bool anySell = (LB.sigBar == bar_index and not LB.sigBuy) or (LS.sigBar == bar_index and not LS.sigBuy)
 alertcondition(anyBuy, "缠论买点", "缠论：出现买点（1买/2买/3买/盘背买）")
 alertcondition(anySell, "缠论卖点", "缠论：出现卖点（1卖/2卖/3卖/盘背卖）")
+alertcondition(LB.stopBar == bar_index or LS.stopBar == bar_index, "缠论理论止损触发", "缠论：买卖点的理论止损被触发")

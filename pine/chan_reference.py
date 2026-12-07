@@ -69,6 +69,7 @@ class Signal:
     level: str  # "笔" 或 "段"
     bar: int
     price: float
+    stop: float = float("nan")  # 理论止损位（见 Level._eval_signals）
     note: str = ""  # 3买/3卖：参考中枢区间，离开段穿越整个中枢时注明“穿越”
 
 
@@ -372,6 +373,7 @@ class Level:
         tdir = -1 if buy else 1
         side = "买" if buy else "卖"
         txt = ""
+        stop = float("nan")
 
         # 第一类：趋势背驰（第24、37课）/ 盘整背驰（第27课）
         ext = c.dd if buy else c.gg
@@ -387,6 +389,7 @@ class Level:
                             b_area = self.area(z[bs].b, z[be].b, not buy)
                             if b_area is not None and c_area < b_area:
                                 txt = "1" + side
+                                stop = P.p  # 再创新低/新高 → 背驰判断失败
                                 if buy:
                                     self.b1, self.b1_lei = m + 1, False
                                 else:
@@ -397,6 +400,7 @@ class Level:
                             a_area = self.area(z[ai].b, z[c.i0].b, not buy)
                             if a_area is not None and c_area < a_area:
                                 txt = "盘背" + side
+                                stop = P.p
                                 # 盘整背驰构成类第一类买卖点（第27课），其后可出类二类
                                 if buy:
                                     self.b1, self.b1_lei = m + 1, True
@@ -418,6 +422,12 @@ class Level:
                 cross = q * z[m - 1].p < q * (c.zd if buy else c.zg)
                 note = f"参考 {c.zd:.2f}–{c.zg:.2f}" + (" 穿越" if cross else "")
 
+        # 理论止损：2买 → 1买（或盘背）极值；3买 → ZG，3卖 → ZD；重合时取更近者
+        if two or three:
+            s2 = z[prev1].p if two else None
+            s3 = (c.zg if buy else c.zd) if three else None
+            cands = [v for v in (s2, s3) if v is not None]
+            stop = max(cands) if buy else min(cands)
         if two and three:
             txt = lei + "2/3" + side
         elif two:
@@ -425,7 +435,7 @@ class Level:
         elif three:
             txt = "3" + side
         if txt:
-            self.signals.append(Signal(txt, self.tag, P.b, P.p, note))
+            self.signals.append(Signal(txt, self.tag, P.b, P.p, stop, note))
 
     def trend_text(self) -> str:
         if not self.zss:
@@ -565,7 +575,7 @@ def main(argv: List[str]) -> None:
     print("买卖点统计：", dict(Counter(f"{s.level}{s.kind}" for s in r.signals)))
     print("最近 10 个买卖点：")
     for s in r.signals[-10:]:
-        print(f"  K线#{s.bar:<6} {s.level}{s.kind:<5} {s.price:.2f}  {s.note}")
+        print(f"  K线#{s.bar:<6} {s.level}{s.kind:<5} {s.price:.2f}  止损 {s.stop:.2f}  {s.note}")
 
 
 if __name__ == "__main__":
