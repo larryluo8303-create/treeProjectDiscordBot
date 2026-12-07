@@ -188,3 +188,61 @@ class TestRouteAnswerSignalQuery:
             question="我刚买了特斯拉车，要不要退掉？",
         )
         assert result["action"] == "skip"
+
+class TestRouteAnswerImage:
+    """Image analysis is judged on its own confidence, not KB retrieval."""
+
+    def test_image_without_kb_context_auto_replies(self):
+        result = route_answer(
+            answer="日线MACD金叉，均线多头排列，趋势偏强",
+            confidence=8,
+            threshold=7,
+            context_count=0,
+            best_distance=1.0,
+            question="",
+            is_image=True,
+        )
+        assert result["action"] == "auto_reply"
+
+    def test_image_low_confidence_forwards(self):
+        result = route_answer(
+            answer="图片不太清楚",
+            confidence=4,
+            threshold=7,
+            context_count=0,
+            question="",
+            is_image=True,
+        )
+        assert result["action"] == "forward_to_owner"
+
+    def test_image_answer_with_trade_call_forwards(self):
+        result = route_answer(
+            answer="形态走好，现在可以买入",
+            confidence=9,
+            threshold=7,
+            context_count=0,
+            question="",
+            is_image=True,
+        )
+        assert result["action"] == "forward_to_owner"
+
+    def test_image_signal_question_still_forwards(self):
+        result = route_answer(
+            answer="趋势偏强",
+            confidence=9,
+            threshold=7,
+            context_count=0,
+            question="这张图现在能买吗",
+            is_image=True,
+        )
+        assert result["action"] == "forward_to_owner"
+
+    def test_text_without_context_still_forwards(self):
+        result = route_answer(
+            answer="something",
+            confidence=9,
+            threshold=7,
+            context_count=0,
+            question="怎么看大盘",
+        )
+        assert result["action"] == "forward_to_owner"

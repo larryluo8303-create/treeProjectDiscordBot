@@ -718,3 +718,70 @@ USER_PROMPT_TEMPLATE: str = """以下是我过去在频道中发过的相关帖�
 </user_question>
 
 请根据我上面的历史帖子，用我的风格来回答这个问题。如果对话记录中有上下文相关信息，请结合来回答。"""
+
+
+def _env_bool(key: str, default: str) -> bool:
+    return os.getenv(key, default).lower() in ("1", "true", "yes")
+
+
+# ---------------------------------------------------------------------------
+# Review fallback — never leave a forwarded question unanswered
+# ---------------------------------------------------------------------------
+# If the owner has not reviewed a forwarded question within REVIEW_FALLBACK_MINUTES:
+#   * draft confidence >= REVIEW_FALLBACK_MIN_CONFIDENCE and not a signal question
+#     -> post the draft with an "AI, not yet reviewed" label
+#   * otherwise -> post a short holding reply; the item stays open for the owner
+REVIEW_FALLBACK_ENABLED: bool = _env_bool("REVIEW_FALLBACK_ENABLED", "true")
+REVIEW_FALLBACK_MINUTES: float = float(os.getenv("REVIEW_FALLBACK_MINUTES", "30"))
+REVIEW_FALLBACK_MIN_CONFIDENCE: int = int(os.getenv("REVIEW_FALLBACK_MIN_CONFIDENCE", "5"))
+# Questions older than this get no fallback (a reply hours later is not useful).
+REVIEW_FALLBACK_MAX_AGE_HOURS: float = float(os.getenv("REVIEW_FALLBACK_MAX_AGE_HOURS", "6"))
+REVIEW_FALLBACK_AI_LABEL: str = os.getenv(
+    "REVIEW_FALLBACK_AI_LABEL", "🤖 AI 回答（频道主暂未审核，仅供参考）"
+)
+REVIEW_FALLBACK_HOLDING_TEXT: str = os.getenv(
+    "REVIEW_FALLBACK_HOLDING_TEXT", "这个问题已经转给频道主了，他看到后会回复你 🙏"
+)
+# Daily batch digest of still-open reviews, DMed to the owner (Eastern time).
+REVIEW_DIGEST_ENABLED: bool = _env_bool("REVIEW_DIGEST_ENABLED", "true")
+REVIEW_DIGEST_HOUR_ET: int = int(os.getenv("REVIEW_DIGEST_HOUR_ET", "20"))
+
+# ---------------------------------------------------------------------------
+# Retrieval quality — recency weighting, citations, keyword (hybrid) search
+# ---------------------------------------------------------------------------
+# Re-rank by distance + RAG_RECENCY_WEIGHT * age_penalty, where age_penalty rises
+# from 0 (today) toward 1 with a half-life of RAG_RECENCY_HALF_LIFE_DAYS.
+FEATURE_RECENCY_RERANK: bool = _env_bool("FEATURE_RECENCY_RERANK", "true")
+RAG_RECENCY_WEIGHT: float = float(os.getenv("RAG_RECENCY_WEIGHT", "0.1"))
+RAG_RECENCY_HALF_LIFE_DAYS: float = float(os.getenv("RAG_RECENCY_HALF_LIFE_DAYS", "90"))
+# Append "出处" links (date + jump link) to auto-replies.
+FEATURE_SOURCE_CITATIONS: bool = _env_bool("FEATURE_SOURCE_CITATIONS", "true")
+FEATURE_SOURCE_CITATIONS_CANARY_CHANNEL_IDS: list[int] = parse_id_list(
+    "FEATURE_SOURCE_CITATIONS_CANARY_CHANNEL_IDS"
+)
+SOURCE_CITATIONS_MAX: int = int(os.getenv("SOURCE_CITATIONS_MAX", "2"))
+# Also retrieve documents that literally contain tickers named in the question.
+FEATURE_HYBRID_SEARCH: bool = _env_bool("FEATURE_HYBRID_SEARCH", "true")
+# Keyword hits may be up to this much further away than RAG_MAX_DISTANCE.
+HYBRID_DISTANCE_SLACK: float = float(os.getenv("HYBRID_DISTANCE_SLACK", "0.15"))
+
+# ---------------------------------------------------------------------------
+# Watchlist — /watch TICKER, DM when the owner posts about it
+# ---------------------------------------------------------------------------
+WATCHLIST_ENABLED: bool = _env_bool("WATCHLIST_ENABLED", "true")
+# Channels whose owner posts trigger alerts (default: TARGET_CHANNEL_IDS).
+WATCHLIST_SOURCE_CHANNEL_IDS: list[int] = parse_id_list("WATCHLIST_SOURCE_CHANNEL_IDS")
+# Members with one of these roles get signal posts in full; others get a teaser.
+WATCHLIST_PREMIUM_ROLE_IDS: list[int] = parse_id_list("WATCHLIST_PREMIUM_ROLE_IDS")
+WATCHLIST_MAX_PER_USER: int = int(os.getenv("WATCHLIST_MAX_PER_USER", "10"))
+WATCHLIST_COOLDOWN_MINUTES: float = float(os.getenv("WATCHLIST_COOLDOWN_MINUTES", "60"))
+WATCHLIST_MAX_DMS_PER_POST: int = int(os.getenv("WATCHLIST_MAX_DMS_PER_POST", "200"))
+WATCHLIST_DM_DELAY_SECONDS: float = float(os.getenv("WATCHLIST_DM_DELAY_SECONDS", "1.0"))
+
+# ---------------------------------------------------------------------------
+# Knowledge-gap lessons — weekly DM of unanswered questions, owner replies by voice
+# ---------------------------------------------------------------------------
+GAP_LESSON_ENABLED: bool = _env_bool("GAP_LESSON_ENABLED", "true")
+GAP_LESSON_WEEKDAY: int = int(os.getenv("GAP_LESSON_WEEKDAY", "6"))  # 0=Mon … 6=Sun (ET)
+GAP_LESSON_HOUR_ET: int = int(os.getenv("GAP_LESSON_HOUR_ET", "19"))
+GAP_LESSON_COUNT: int = int(os.getenv("GAP_LESSON_COUNT", "5"))

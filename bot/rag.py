@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import chromadb
@@ -16,16 +17,22 @@ from bot.utils import data_path as _data_path
 from bot.config import (
     DEFAULT_STYLE_GUIDELINES,
     EMBEDDING_MODEL,
+    FEATURE_HYBRID_SEARCH,
+    FEATURE_RECENCY_RERANK,
+    HYBRID_DISTANCE_SLACK,
     LLM_MAX_TOKENS,
     LLM_MODEL,
     LLM_TEMPERATURE,
     RAG_MAX_DISTANCE,
+    RAG_RECENCY_HALF_LIFE_DAYS,
+    RAG_RECENCY_WEIGHT,
     RAG_TOP_K,
     SYSTEM_PROMPT_TEMPLATE,
     USER_PROMPT_TEMPLATE,
     VISION_MODEL,
     get_locale,
 )
+from bot.tickers import contains_term, extract_tickers, search_terms_for
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +107,69 @@ def _build_negative_guidance() -> str:
 # ── Retrieval ────────────────────────────────────────────────────────────────
 
 
+def _parse_doc_time(meta: dict) -> datetime | None:
+    """Return the document's timestamp as an aware UTC datetime, if present."""
+    raw = (meta or {}).get("timestamp") or ""
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def recency_penalty(meta: dict, now: datetime | None = None) -> float:
+    """Age penalty in [0, 1): 0 for today, 0.5 at one half-life, → 1 when old.
+
+    Documents without a timestamp get no penalty.
+    """
+    dt = _parse_doc_time(meta)
+    if dt is None or RAG_RECENCY_HALF_LIFE_DAYS <= 0:
+        return 0.0
+    now = now or datetime.now(timezone.utc)
+    age_days = max(0.0, (now - dt).total_seconds() / 86400)
+    return 1.0 - 0.5 ** (age_days / RAG_RECENCY_HALF_LIFE_DAYS)
+
+
+# Rank bonus for documents that literally contain a ticker from the question.
+_KEYWORD_RANK_BONUS = 0.05
+
+
+async def _keyword_candidates(
+    question: str,
+    question_embedding: list[float],
+    collection: chromadb.Collection,
+    n_results: int,
+) -> list[tuple[str, dict, float]]:
+    """Vector search restricted to documents that contain a ticker from the question."""
+    hits: list[tuple[str, dict, float]] = []
+    for ticker in extract_tickers(question)[:3]:
+        for term in search_terms_for(ticker)[:4]:
+            try:
+                res = await collection.query(
+                    query_embeddings=[question_embedding],
+                    n_results=n_results,
+                    where_document={"$contains": term},
+                    include=["documents", "metadatas", "distances"],
+                )
+            except Exception as exc:  # no matches / unsupported filter
+                logger.debug("Keyword search for %r failed: %s", term, exc)
+                continue
+            docs = (res.get("documents") or [[]])[0] or []
+            metas = (res.get("metadatas") or [[]])[0] or [{}] * len(docs)
+            dists = (res.get("distances") or [[]])[0] or []
+            # $contains is a substring match ("es" is in "yes"); keep whole words only.
+            hits.extend(
+                (doc, meta, dist)
+                for doc, meta, dist in zip(docs, metas, dists)
+                if contains_term(doc, term)
+            )
+    return hits
+
+
 async def retrieve_context(
     question: str,
     collection: chromadb.Collection,
@@ -109,7 +179,13 @@ async def retrieve_context(
 ) -> list[dict]:
     """Retrieve top-K relevant historical posts for a question.
 
-    Returns list of ``{text, score, metadata}`` sorted by relevance (best first).
+    Candidates come from vector search plus (with FEATURE_HYBRID_SEARCH) a
+    keyword-restricted search for tickers named in the question. They are
+    filtered by distance, de-duplicated, then ranked by distance with a bonus
+    for keyword hits and (with FEATURE_RECENCY_RERANK) a penalty for age.
+
+    Returns list of ``{text, score, distance, metadata, keyword_match}`` sorted
+    best first. ``distance`` is the raw embedding distance.
     """
     # Embed the question (with LRU cache)
     question_embedding = embedding_cache.get(question)
@@ -117,48 +193,74 @@ async def retrieve_context(
         question_embedding = await _embedding_with_retry(openai_client, question)
         embedding_cache.put(question, question_embedding)
 
+    # Fetch extra candidates when re-ranking so recent posts can move up.
+    fetch_k = top_k * 2 if FEATURE_RECENCY_RERANK else top_k
+
     # Query ChromaDB (async wrapper delegates to thread)
     results = await collection.query(
         query_embeddings=[question_embedding],
-        n_results=top_k,
+        n_results=fetch_k,
         include=["documents", "metadatas", "distances"],
     )
 
-    if not results["documents"] or not results["documents"][0]:
+    candidates: list[tuple[str, dict, float, bool]] = []
+    if results.get("documents") and results["documents"][0]:
+        candidates.extend(
+            (doc, meta, dist, False)
+            for doc, meta, dist in zip(
+                results["documents"][0], results["metadatas"][0], results["distances"][0],
+            )
+        )
+    if FEATURE_HYBRID_SEARCH:
+        keyword_hits = await _keyword_candidates(
+            question, question_embedding, collection, top_k,
+        )
+        candidates.extend((doc, meta, dist, True) for doc, meta, dist in keyword_hits)
+
+    if not candidates:
         logger.info("No results found for query: %s", question[:100])
         return []
 
-    documents = results["documents"][0]
-    metadatas = results["metadatas"][0]
-    distances = results["distances"][0]
-
-    # Filter by max distance and deduplicate
-    context_items: list[dict] = []
-    seen_texts: set[str] = set()
-
-    for doc, meta, dist in zip(documents, metadatas, distances):
-        if dist > max_distance:
+    # Filter by max distance and deduplicate (keyword flag survives a merge)
+    by_key: dict[str, dict] = {}
+    for doc, meta, dist, is_keyword in candidates:
+        limit = max_distance + (HYBRID_DISTANCE_SLACK if is_keyword else 0.0)
+        if dist > limit:
             continue
         # Dedup key: combine head + tail so messages that share a common opener
         # (e.g. "做ES主要看...") but diverge later are NOT collapsed, while truly
         # near-identical messages still are.
         normalized = doc.strip().lower()
         doc_key = normalized[:200] + "||" + normalized[-80:]
-        if doc_key in seen_texts:
+        existing = by_key.get(doc_key)
+        if existing is not None:
+            existing["keyword_match"] = existing["keyword_match"] or is_keyword
             continue
-        seen_texts.add(doc_key)
-
-        context_items.append({
+        by_key[doc_key] = {
             "text": doc,
             "score": 1.0 - dist,  # convert distance to similarity
             "distance": dist,
             "metadata": meta or {},
-        })
+            "keyword_match": is_keyword,
+        }
+
+    now = datetime.now(timezone.utc)
+
+    def _rank(item: dict) -> float:
+        rank = item["distance"]
+        if item["keyword_match"]:
+            rank -= _KEYWORD_RANK_BONUS
+        if FEATURE_RECENCY_RERANK:
+            rank += RAG_RECENCY_WEIGHT * recency_penalty(item["metadata"], now)
+        return rank
+
+    context_items = sorted(by_key.values(), key=_rank)[:top_k]
 
     logger.info(
-        "Retrieved %d context items (filtered from %d) for query: %s",
+        "Retrieved %d context items (from %d candidates, %d keyword) for query: %s",
         len(context_items),
-        len(documents),
+        len(candidates),
+        sum(1 for c in candidates if c[3]),
         question[:80],
     )
     return context_items
@@ -186,6 +288,8 @@ def _build_context_block(context_chunks: list[dict]) -> str:
     Each chunk is wrapped in <retrieved_post> boundary tags so the model can
     distinguish untrusted retrieved data from instructions (prompt-injection
     mitigation; see the system prompt rule on untrusted data boundaries).
+    Each example is also labelled with its post date when known, so the model
+    can prefer the newest view when older posts disagree.
     """
     blocks: list[str] = []
     for i, chunk in enumerate(context_chunks, 1):
@@ -193,12 +297,63 @@ def _build_context_block(context_chunks: list[dict]) -> str:
         doc_type = meta.get("type", "")
         text = chunk["text"]
 
+        label = f"Example {i}"
         if doc_type == "qa_pair":
-            blocks.append(f"[Example {i} — Q&A]\n<retrieved_post>\n{text}\n</retrieved_post>")
-        else:
-            blocks.append(f"[Example {i}]\n<retrieved_post>\n{text}\n</retrieved_post>")
+            label += " — Q&A"
+        dt = _parse_doc_time(meta)
+        if dt is not None:
+            label += f" · {dt.date().isoformat()}"
+        blocks.append(f"[{label}]\n<retrieved_post>\n{text}\n</retrieved_post>")
 
     return "\n\n---\n\n".join(blocks)
+
+
+_RECENCY_PROMPT_RULE = (
+    "【时效性】历史帖子标注了发布日期。不同日期的观点有冲突时，以日期最新的为准；"
+    "如果你引用的观点已经是一个月以前的，简短说明是什么时候说的（例如“10月初提到过”）。"
+)
+
+
+# Learned review Q&A pairs: their message id is the member's question.
+_NON_OWNER_SOURCES = frozenset({"owner_review", "app_review"})
+
+
+def format_citations(
+    context_chunks: list[dict],
+    guild_id: int | None,
+    max_items: int = 2,
+) -> str:
+    """Build a "📎 出处" line linking the top source posts, newest date shown.
+
+    Only chunks with a known channel and message id are linked; returns "" if
+    none qualify or *guild_id* is unknown.
+    """
+    if not guild_id or max_items <= 0:
+        return ""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for chunk in context_chunks:
+        meta = chunk.get("metadata") or {}
+        if meta.get("source") in _NON_OWNER_SOURCES:
+            continue  # message id points at a member's question, not an owner post
+        channel_id = str(meta.get("channel_id") or "").strip()
+        message_id = str(
+            meta.get("message_id") or meta.get("source_message_id") or ""
+        ).strip()
+        if not (channel_id.isdigit() and message_id.isdigit()) or message_id in seen:
+            continue
+        seen.add(message_id)
+        dt = _parse_doc_time(meta)
+        label = f"{dt.month}/{dt.day}" if dt else "原帖"
+        if dt and dt.year != datetime.now(timezone.utc).year:
+            label = f"{dt.year}/{dt.month}/{dt.day}"
+        url = f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
+        parts.append(f"[{label}](<{url}>)")
+        if len(parts) >= max_items:
+            break
+    if not parts:
+        return ""
+    return "📎 出处：" + " · ".join(parts)
 
 
 def _parse_confidence(text: str) -> tuple[str, int]:
@@ -539,6 +694,20 @@ async def generate_answer(
     tuple[str, int]
         (answer_text, confidence_score)
     """
+    answer, confidence, _ = await generate_answer_with_stats(
+        question, context_chunks, openai_client, conversation_history,
+    )
+    return answer, confidence
+
+
+async def generate_answer_with_stats(
+    question: str,
+    context_chunks: list[dict],
+    openai_client: openai.AsyncOpenAI,
+    conversation_history: str = "",
+) -> tuple[str, int, int]:
+    """Like ``generate_answer`` but also returns how many price levels the
+    model emitted and the redaction removed (used by the evaluation)."""
     style_guidelines = _load_style_guidelines()
     system_prompt = SYSTEM_PROMPT_TEMPLATE.format(style_guidelines=style_guidelines)
     if allow_own_knowledge:
@@ -548,6 +717,8 @@ async def generate_answer(
     negative_guidance = _build_negative_guidance()
     if negative_guidance:
         system_prompt += "\n\n" + negative_guidance
+    if FEATURE_RECENCY_RERANK:
+        system_prompt += "\n\n" + _RECENCY_PROMPT_RULE
 
     context_block = _build_context_block(context_chunks)
     user_prompt = USER_PROMPT_TEMPLATE.format(
@@ -570,7 +741,7 @@ async def generate_answer(
         # user-facing "try later" message instead of silently dropping.
         return get_locale("no_answer"), 1
     if raw_answer is None:
-        return get_locale("no_answer"), 1
+        return get_locale("no_answer"), 1, 0
 
     answer, confidence = _parse_confidence(raw_answer)
     answer, redactions = _redact_price_levels(answer)
@@ -582,7 +753,7 @@ async def generate_answer(
         answer = answer.rstrip() + "\n\n" + OWN_KNOWLEDGE_DISCLAIMER
         logger.info("Appended own-knowledge disclaimer to answer")
     logger.info("Generated answer (confidence=%d, len=%d chars)", confidence, len(answer))
-    return answer, confidence
+    return answer, confidence, redactions
 
 
 # ── Full pipeline ────────────────────────────────────────────────────────────

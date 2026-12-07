@@ -49,6 +49,9 @@ from bot.youtube_monitor import YouTubeMonitorCog
 from bot.acquisition_cog import AcquisitionCog
 from bot.trial_cog import TrialCog
 from bot.credit_cog import CreditCog
+from bot.renewal_reminder_cog import RenewalReminderCog
+from bot.watchlist import WatchlistCog
+from bot.gap_lessons import GapLessonCog
 
 # 个股订阅 Cog（2026-10-10 新增）：实现放在 ~/workspace/bot-ops/subscription_cog.py，
 # 不在 repo 内；导入失败时降级（不注册），不影响 bot 启动。
@@ -172,6 +175,11 @@ async def main() -> None:
         except Exception as exc:
             logger.warning("Failed to sync slash commands: %s", exc)
 
+    # Persistent review buttons work across restarts (keyed by review item id)
+    from bot.review_actions import ReviewButton, configure as configure_review_actions
+    configure_review_actions(collection, openai_client)
+    bot.add_dynamic_items(ReviewButton)
+
     # Register cogs
     await bot.add_cog(MessageListener(bot, collection, openai_client))
     await bot.add_cog(PromotionCommands(bot))
@@ -192,6 +200,7 @@ async def main() -> None:
     await bot.add_cog(AcquisitionCog(bot))
     await bot.add_cog(TrialCog(bot))
     await bot.add_cog(CreditCog(bot))
+    await bot.add_cog(RenewalReminderCog(bot))
     await bot.add_cog(PromoMonitorCog(bot))
     await bot.add_cog(WeeklySummaryCog(bot, openai_client))
     await bot.add_cog(DailySummaryCog(bot, openai_client))
@@ -205,6 +214,8 @@ async def main() -> None:
     # view rebuilds its state from the review queue. See bot/review.py.
     from bot.review import ReviewView
     bot.add_view(ReviewView(None, "", bot, collection=collection, openai_client=openai_client))
+    await bot.add_cog(WatchlistCog(bot))
+    await bot.add_cog(GapLessonCog(bot, collection, openai_client))
 
     # ── Webhook server (optional) ────────────────────────────────────────
     webhook_server = None

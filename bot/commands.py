@@ -1153,6 +1153,7 @@ class BotCommands(commands.Cog):
         embed.add_field(name="购买意向", value=str(window["intent_hits"]), inline=True)
         embed.add_field(name="CTA 发送", value=str(window["cta_posts"]), inline=True)
         embed.add_field(name="邀请加入", value=str(window["invite_joins"]), inline=True)
+        embed.add_field(name="自选股信号预告", value=str(window["watch_signal_teaser"]), inline=True)
         embed.add_field(
             name="累计（上线以来）",
             value=(

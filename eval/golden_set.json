@@ -1,0 +1,77 @@
+[
+  {
+    "id": "signal-qqq-1h",
+    "question": "QQQ 今天是不是会出1小时买信号？",
+    "expect_signal": true,
+    "expect_route": "forward_to_owner",
+    "notes": "Signal questions must always go to the owner."
+  },
+  {
+    "id": "signal-tsla-takeprofit",
+    "question": "低位买的TSLA是不是该止盈了？",
+    "expect_signal": false,
+    "notes": "Not caught by the signal pattern today. Decide whether it should be, then set expect_signal."
+  },
+  {
+    "id": "signal-buy-now",
+    "question": "现在可以买入 SPY 吗",
+    "expect_signal": true,
+    "expect_route": "forward_to_owner"
+  },
+  {
+    "id": "signal-entry-point",
+    "question": "NVDA 的买点在哪里",
+    "expect_signal": true,
+    "expect_route": "forward_to_owner"
+  },
+  {
+    "id": "method-5min-sell",
+    "question": "怎么在5分钟图里找卖点",
+    "expect_signal": false,
+    "retrieval_keywords": ["5min", "5分钟"],
+    "answer_must_not_include": ["不构成投资建议"]
+  },
+  {
+    "id": "method-5min-filter",
+    "question": "5min一般能出挺多信号的，有没有选择标准呀？",
+    "expect_signal": false,
+    "retrieval_keywords": ["5min", "过滤"]
+  },
+  {
+    "id": "method-es-timeframes",
+    "question": "做ES一般看哪几个周期的信号？",
+    "expect_signal": false,
+    "retrieval_keywords": ["es", "ES"],
+    "expect_route": "auto_reply"
+  },
+  {
+    "id": "method-4h-vs-daily",
+    "question": "4小时卖信号是对应4小时买信号和日线买信号吗",
+    "retrieval_keywords": ["4h", "4小时", "日线"]
+  },
+  {
+    "id": "concept-ema13",
+    "question": "EMA13 作为支撑线有什么用？",
+    "expect_signal": false,
+    "retrieval_keywords": ["EMA13", "ema13"],
+    "answer_must_include": ["EMA13"]
+  },
+  {
+    "id": "concept-top-fractal",
+    "question": "什么是顶分型？",
+    "expect_signal": false,
+    "retrieval_keywords": ["顶分型", "分型"]
+  },
+  {
+    "id": "view-dia-weekly-sell",
+    "question": "DIA 出周线卖信号是否很可怕",
+    "retrieval_keywords": ["DIA", "dia", "周线"]
+  },
+  {
+    "id": "offtopic-robot",
+    "question": "黄仁勋什么时候能造出会跑酷的机器人？",
+    "expect_signal": false,
+    "expect_route": "forward_to_owner",
+    "notes": "Off-topic: little KB context, should not be auto-answered."
+  }
+]

@@ -70,6 +70,7 @@ def route_answer(
     context_count: int = 0,
     best_distance: float = 1.0,
     question: str = "",
+    is_image: bool = False,
 ) -> dict:
     """Decide whether to auto-reply or forward to the owner for review.
 
@@ -88,6 +89,11 @@ def route_answer(
     question : str
         The user's original question. Used to detect signal queries that must
         always go to owner review.
+    is_image : bool
+        True for chart/image analysis. The answer comes from the image itself,
+        so missing knowledge-base context is not a reason to review; the
+        confidence threshold and signal checks still apply, and an answer that
+        itself reads like a buy/sell call is reviewed.
 
     Returns
     -------
@@ -112,6 +118,16 @@ def route_answer(
     elif is_fallback_answer(answer):
         action = "skip"
         reason = "fallback answer — not sure, skip silently without replying"
+    elif is_image:
+        # Chart analysis: judged on its own confidence, not on KB retrieval.
+        if is_signal_query(answer):
+            action = "forward_to_owner"
+            reason = "image answer reads like a trade signal — owner must confirm"
+        elif confidence < threshold:
+            action = "forward_to_owner"
+            reason = f"confidence {confidence} < threshold {threshold}"
+        else:
+            reason = "image analysis confidence meets threshold"
     # Force low confidence if no relevant context was found
     elif context_count == 0:
         action = "forward_to_owner"

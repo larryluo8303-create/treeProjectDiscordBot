@@ -356,6 +356,7 @@ class SchedulerCog(commands.Cog):
         subtasks.append(("reminders", self._process_reminders(now)))
         subtasks.append(("faq_push", self._process_faq_push(now)))
         subtasks.append(("learning_gap_report", self._process_learning_gap_report(now)))
+        subtasks.append(("reviews", self._process_reviews(now)))
         if FEATURE_SLA_MONITORING:
             subtasks.append(("sla_monitoring", evaluate_and_alert(self.bot, bot_stats)))
         # Owner observability: anomaly DM alerts + daily health digest.
@@ -678,6 +679,18 @@ class SchedulerCog(commands.Cog):
         self._faq_last_pushed_date = today_str
         self._save_faq_push_state()
         logger.info("FAQ push: posted %d items to %d channel(s)", len(items), sent)
+
+    async def _process_reviews(self, now: datetime) -> None:
+        """Timeout fallback for unreviewed questions + daily batch digest."""
+        from bot.review_actions import run_fallbacks, send_review_digest
+        try:
+            await run_fallbacks(self.bot, now.timestamp())
+        except Exception as exc:
+            logger.warning("Review fallback pass failed: %s", exc)
+        try:
+            await send_review_digest(self.bot, now)
+        except Exception as exc:
+            logger.warning("Review digest failed: %s", exc)
 
     async def _process_learning_gap_report(self, now: datetime) -> None:
         if not FEATURE_FEEDBACK_LEARNING:

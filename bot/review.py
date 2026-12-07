@@ -388,8 +388,16 @@ async def send_for_review(
     context_snippets: list[dict] | None = None,
     collection=None,
     openai_client=None,
+    review_item_id: str | None = None,
+    question_text: str | None = None,
 ) -> None:
-    """DM the owner with the question, draft answer, and review buttons."""
+    """DM the owner with the question, draft answer, and review buttons.
+
+    With *review_item_id* the buttons are persistent (they survive restarts and
+    act through the shared review queue); without it the legacy one-hour view
+    is used. *question_text* overrides the message content (e.g. a voice
+    transcript).
+    """
     if not OWNER_USER_ID:
         # Misconfigured deployment — don't silently drop the review request.
         # Log loudly and tell the user their question was recorded.
@@ -451,10 +459,11 @@ async def send_for_review(
     )
 
     # Truncate question for embed
-    question_text = original_message.content[:1000]
+    if question_text is None:
+        question_text = original_message.content or ""
     embed.add_field(
         name="Question",
-        value=question_text or "(no text)",
+        value=question_text[:1000] or "(no text)",
         inline=False,
     )
     embed.add_field(
@@ -482,8 +491,17 @@ async def send_for_review(
             inline=False,
         )
 
-    view = ReviewView(original_message, draft_answer, bot,
-                       collection=collection, openai_client=openai_client)
+    if review_item_id:
+        from bot.config import REVIEW_FALLBACK_ENABLED, REVIEW_FALLBACK_MINUTES
+        from bot.review_actions import build_review_view
+        view = build_review_view(review_item_id)
+        if REVIEW_FALLBACK_ENABLED:
+            embed.set_footer(
+                text=f"{REVIEW_FALLBACK_MINUTES:g} 分钟内未处理将自动兜底回复"
+            )
+    else:
+        view = ReviewView(original_message, draft_answer, bot,
+                          collection=collection, openai_client=openai_client)
 
     try:
         await owner.send(embed=embed, view=view)

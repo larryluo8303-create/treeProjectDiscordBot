@@ -90,6 +90,7 @@ def _empty_funnel() -> dict:
         "intent_hits": 0,
         "cta_posts": 0,
         "invite_joins": 0,
+        "watch_signal_teaser": 0,
         "daily": {},
     }
 
