@@ -56,6 +56,8 @@ sigLen     = input.int(9, "信号", group = grpSig, inline = "m")
 grpStop     = "理论止损"
 showStop    = input.bool(true, "标记每个买卖点的理论止损位", group = grpStop, tooltip = "1买/1卖、盘背：买卖点本身的极值（再创新低/新高 = 背驰判断失败）。\n2买/类2买：前面1买（或盘背）的极值（2买定义即不破1买）。\n3买：中枢 ZG；3卖：中枢 ZD（回到中枢 = 3买/3卖失败）。\n2/3买：取两者中更近的一个。\n同级别出现反向买卖点后止损线结束（按理论应在卖点离场）。")
 stopOnClose = input.bool(true, "按收盘价确认跌破/升破", group = grpStop, tooltip = "关闭则盘中最低/最高价触及即算触发")
+stopTxtSz   = input.string("中", "止损 / 目标文字大小", options = ["小", "中", "大"], group = grpStop)
+stopSize    = stopTxtSz == "小" ? size.tiny : stopTxtSz == "中" ? size.small : size.normal
 
 grpHi     = "递归 / 区间套"
 showHiLv  = input.bool(true, "更高一级（线段走势类型递归）中枢与买卖点", group = grpHi, tooltip = "以线段级别第一类买卖点（含盘整背驰点）为走势类型端点，再做一次中枢递推 f2（第35、84课）。需要很长的历史数据才会出现。")
@@ -551,18 +553,19 @@ f_sig(Level L, Pt P, string txt, bool buy, color col, string note = "", float st
                     if o.buy != buy
                         o.ln.set_x2(bar_index)
                         o.ln.set_color(color.new(color.gray, 40))
-                        o.lb.set_textcolor(color.new(color.gray, 20))
+                        o.lb.set_color(color.new(color.gray, 30))
+                        o.lb.set_textcolor(color.white)
                         L.stops.remove(i)
             if showStop and not na(stop)
                 color sc = buy ? color.new(color.red, 15) : color.new(color.green, 15)
-                line ln = line.new(P.b, stop, bar_index, stop, color = sc, style = line.style_dashed, width = 1)
-                label lb = label.new(P.b, stop, L.tag + txt + " 止损 " + str.tostring(stop, format.mintick), style = label.style_label_left, color = color.new(color.white, 100), textcolor = sc, size = size.tiny)
+                line ln = line.new(P.b, stop, bar_index, stop, color = sc, style = line.style_dashed, width = 2)
+                label lb = label.new(P.b, stop, "止损 " + str.tostring(stop, format.mintick) + "（" + L.tag + txt + "）", style = label.style_label_left, color = color.new(buy ? color.red : color.green, 0), textcolor = color.white, size = stopSize)
                 L.stops.push(Stop.new(ln, lb, stop, buy, L.tag + txt, false))
             if showTgt and not na(target)
                 // 第29课：趋势背驰后，至少回到最后一个中枢的范围
                 color tcol = buy ? color.new(color.lime, 10) : color.new(color.fuchsia, 10)
                 line ln2 = line.new(P.b, target, bar_index, target, color = tcol, style = line.style_dotted, width = 1)
-                label lb2 = label.new(P.b, target, L.tag + txt + " 目标·回中枢 " + str.tostring(target, format.mintick), style = label.style_label_left, color = color.new(color.white, 100), textcolor = tcol, size = size.tiny)
+                label lb2 = label.new(P.b, target, "目标·回中枢 " + str.tostring(target, format.mintick) + "（" + L.tag + txt + "）", style = label.style_label_left, color = color.new(buy ? #2e7d32 : #ad1457, 0), textcolor = color.white, size = stopSize)
                 L.stops.push(Stop.new(ln2, lb2, target, buy, L.tag + txt, true))
             // 同时生效的线过多时，最早的一条结束，避免画面杂乱
             if L.stops.size() > 16
@@ -1035,12 +1038,12 @@ method updStops(Level L) =>
                 // 第29课目标：价格回到最后中枢的范围
                 if o.buy ? high >= o.p : low <= o.p
                     o.ln.set_style(line.style_solid)
-                    label.new(bar_index, o.p, "✓回到中枢", style = o.buy ? label.style_label_down : label.style_label_up, color = color.new(color.white, 100), textcolor = o.buy ? color.lime : color.fuchsia, size = size.tiny)
+                    label.new(bar_index, o.p, "✓回到中枢", style = o.buy ? label.style_label_down : label.style_label_up, color = color.new(o.buy ? #2e7d32 : #ad1457, 0), textcolor = color.white, size = stopSize)
                     L.stops.remove(i)
             else if o.buy ? (stopOnClose ? close : low) < o.p : (stopOnClose ? close : high) > o.p
                 o.ln.set_style(line.style_solid)
-                o.ln.set_width(2)
-                label.new(bar_index, o.p, "✕止损", style = o.buy ? label.style_label_up : label.style_label_down, color = color.new(color.white, 100), textcolor = o.buy ? color.red : color.green, size = size.tiny)
+                o.ln.set_width(3)
+                label.new(bar_index, o.p, "✕止损 " + str.tostring(o.p, format.mintick), style = o.buy ? label.style_label_up : label.style_label_down, color = color.new(o.buy ? color.red : color.green, 0), textcolor = color.white, size = stopSize)
                 alert(syminfo.ticker + " " + o.tag + " 理论止损触发 @ " + str.tostring(o.p, format.mintick), alert.freq_once_per_bar)
                 L.stopBar := bar_index
                 L.stops.remove(i)
