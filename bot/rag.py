@@ -696,6 +696,7 @@ async def generate_answer(
     """
     answer, confidence, _ = await generate_answer_with_stats(
         question, context_chunks, openai_client, conversation_history,
+        allow_own_knowledge=allow_own_knowledge,
     )
     return answer, confidence
 
@@ -705,6 +706,7 @@ async def generate_answer_with_stats(
     context_chunks: list[dict],
     openai_client: openai.AsyncOpenAI,
     conversation_history: str = "",
+    allow_own_knowledge: bool = False,
 ) -> tuple[str, int, int]:
     """Like ``generate_answer`` but also returns how many price levels the
     model emitted and the redaction removed (used by the evaluation)."""
@@ -739,7 +741,7 @@ async def generate_answer_with_stats(
     except OpenAIUnavailableError:
         # Rate limit / quota / auth failure after retries — degrade to a
         # user-facing "try later" message instead of silently dropping.
-        return get_locale("no_answer"), 1
+        return get_locale("no_answer"), 1, 0
     if raw_answer is None:
         return get_locale("no_answer"), 1, 0
 
