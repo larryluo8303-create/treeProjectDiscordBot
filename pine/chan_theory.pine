@@ -36,7 +36,8 @@ showZSText = input.bool(true, "中枢小字标注（级别 / 区间 / 关系）"
 
 grpSig     = "背驰 / 买卖点"
 sigLevel   = input.string("笔", "买卖点级别", options = ["笔", "线段", "两者"], group = grpSig)
-showPanBei = input.bool(true, "显示盘整背驰", group = grpSig)
+showPanBei = input.bool(true, "显示盘整背驰（及其后的类2买/类2卖）", group = grpSig)
+strictTrend = input.bool(false, "趋势判定用严格标准 GG/DD（第20课）", group = grpSig, tooltip = "关闭（默认，宽松）：前后中枢区间 [ZD,ZG] 不重叠即算趋势，常见于缠论软件。\n打开（严格）：前后中枢的整个波动区间 [DD,GG] 都不重叠才算趋势，否则视为中枢扩展；笔级别很少满足，1买/1卖会很少。")
 fastLen    = input.int(12, "MACD 快线", group = grpSig, inline = "m")
 slowLen    = input.int(26, "慢线", group = grpSig, inline = "m")
 sigLen     = input.int(9, "信号", group = grpSig, inline = "m")
@@ -108,8 +109,10 @@ type Level
     int       nextMove = 0
     int       searchFrom = 0
     bool      hasCur = false
-    int       b1 = -1          // 最近一次第一类买点的端点序号
-    int       s1 = -1          // 最近一次第一类卖点的端点序号
+    int       b1 = -1          // 最近一次第一类买点（或盘整背驰买点）的端点序号
+    int       s1 = -1          // 最近一次第一类卖点（或盘整背驰卖点）的端点序号
+    bool      b1Lei = false    // true = 来自盘整背驰，其后的二类点标为“类2买”
+    bool      s1Lei = false
     box       hb               // 高级别（扩展）中枢
     int       hbLast = -1
     int       sigBar = -1
@@ -367,10 +370,15 @@ method drawZS(Level L, array<Pt> z, ZS c, int idx) =>
         L.hiZS(z, idx)
     L
 
-// 中枢延伸后，若与前一中枢波动区间出现重叠，趋势关系变为扩展
+// 前后中枢关系：1 上涨，-1 下跌，0 扩展（第20课 中枢中心定理二）
+f_rel(float zg, float zd, float gg, float dd, ZS pz) =>
+    strictTrend ? (dd > pz.gg ? 1 : gg < pz.dd ? -1 : 0) : (zd > pz.zg ? 1 : zg < pz.zd ? -1 : 0)
+
+// 严格标准下：中枢延伸后若与前一中枢波动区间出现重叠，趋势关系变为扩展
+//（宽松标准用 ZG/ZD，中枢形成后不再变化）
 method relUpdate(Level L) =>
     int n = L.zss.size()
-    if n >= 2
+    if strictTrend and n >= 2
         ZS c = L.zss.get(n - 1)
         ZS a = L.zss.get(n - 2)
         if c.rel == 1 and c.dd <= a.gg
@@ -422,7 +430,7 @@ method updateZS(Level L, array<Pt> z, int m) =>
             int rel = 0
             if L.zss.size() > 0
                 ZS pz = L.zss.get(L.zss.size() - 1)
-                rel := dd > pz.gg ? 1 : gg < pz.dd ? -1 : 0
+                rel := f_rel(zg, zd, gg, dd, pz)
             ZS newZ = ZS.new(s, m, zg, zd, gg, dd, 3, rel, false)
             L.zss.push(newZ)
             L.hasCur := true
@@ -474,8 +482,10 @@ method evalSignals(Level L, array<Pt> z, int m) =>
                                 col := buy ? color.new(color.lime, 0) : color.new(color.red, 0)
                                 if buy
                                     L.b1 := m + 1
+                                    L.b1Lei := false
                                 else
                                     L.s1 := m + 1
+                                    L.s1Lei := false
                     else if showPanBei
                         // 只有一个中枢：离开段与进入段比较
                         int ai = c.i0 - 1
@@ -484,10 +494,18 @@ method evalSignals(Level L, array<Pt> z, int m) =>
                             if cA < aA
                                 txt := buy ? "盘背买" : "盘背卖"
                                 col := color.new(color.gray, 0)
+                                // 大级别里盘整背驰构成类第一类买卖点（第27课），其后可出类二类
+                                if buy
+                                    L.b1 := m + 1
+                                    L.b1Lei := true
+                                else
+                                    L.s1 := m + 1
+                                    L.s1Lei := true
 
-        // ── 第二类：第一类买卖点后第一次次级别回调不创新低/新高（第17、21课）──
+        // ── 第二类：一类（或盘整背驰）后第一次次级别回调不创新低/新高（第17、21、53课）──
         bool two = false
         int prev1 = buy ? L.b1 : L.s1
+        string lei = (buy ? L.b1Lei : L.s1Lei) ? "类" : ""
         if prev1 >= 0 and m + 1 == prev1 + 2 and s * P.p < s * z.get(prev1).p
             two := true
 
@@ -500,10 +518,10 @@ method evalSignals(Level L, array<Pt> z, int m) =>
                 three := true
 
         if two and three
-            txt := buy ? "2/3买" : "2/3卖"
+            txt := lei + (buy ? "2/3买" : "2/3卖")
             col := buy ? color.new(color.aqua, 0) : color.new(color.fuchsia, 0)
         else if two
-            txt := buy ? "2买" : "2卖"
+            txt := lei + (buy ? "2买" : "2卖")
             col := buy ? color.new(color.green, 0) : color.new(color.orange, 0)
         else if three
             txt := buy ? "3买" : "3卖"

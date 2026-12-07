@@ -289,8 +289,10 @@ AreaFn = Callable[[int, int, bool], Optional[float]]
 class Level:
     """一个递归层级：对一条“次级别走势”折线计算中枢、走势类型与买卖点"""
 
-    def __init__(self, tag: str, area: AreaFn, pan_bei: bool = True):
+    def __init__(self, tag: str, area: AreaFn, pan_bei: bool = True, strict: bool = False):
+        # strict=True：前后中枢 [DD,GG] 都不重叠才算趋势（第20课）；False：[ZD,ZG] 不重叠即可
         self.tag = tag
+        self.strict = strict
         self.area = area
         self.pan_bei = pan_bei
         self.zss: List[ZS] = []
@@ -299,6 +301,8 @@ class Level:
         self.has_cur = False
         self.b1 = -1  # 最近一次第一类买点的端点序号
         self.s1 = -1
+        self.b1_lei = False  # True = 来自盘整背驰，其后的二类点标“类2买”
+        self.s1_lei = False
         self.signals: List[Signal] = []
 
     # —— f2：依次处理已完成的次级别走势 ——
@@ -319,7 +323,7 @@ class Level:
                 c.i1 = m
                 c.cnt += 1
                 c.gg, c.dd = max(c.gg, hi), min(c.dd, lo)
-                if len(self.zss) >= 2:
+                if self.strict and len(self.zss) >= 2:
                     a = self.zss[-2]
                     if (c.rel == 1 and c.dd <= a.gg) or (c.rel == -1 and c.gg >= a.dd):
                         c.rel = 0  # 波动区间重叠 → 扩展为高级别中枢
@@ -343,7 +347,10 @@ class Level:
                 rel = 0
                 if self.zss:
                     a = self.zss[-1]
-                    rel = 1 if dd > a.gg else (-1 if gg < a.dd else 0)
+                    if self.strict:
+                        rel = 1 if dd > a.gg else (-1 if gg < a.dd else 0)
+                    else:
+                        rel = 1 if zd > a.zg else (-1 if zg < a.zd else 0)
                 self.zss.append(ZS(s, m, zg, zd, gg, dd, 3, rel))
                 self.has_cur = True
             else:
@@ -375,18 +382,24 @@ class Level:
                             if b_area is not None and c_area < b_area:
                                 txt = "1" + side
                                 if buy:
-                                    self.b1 = m + 1
+                                    self.b1, self.b1_lei = m + 1, False
                                 else:
-                                    self.s1 = m + 1
+                                    self.s1, self.s1_lei = m + 1, False
                     elif self.pan_bei:
                         ai = c.i0 - 1
                         if ai >= 0 and z[c.i0].is_top == P.is_top and s * P.p > s * z[c.i0].p:
                             a_area = self.area(z[ai].b, z[c.i0].b, not buy)
                             if a_area is not None and c_area < a_area:
                                 txt = "盘背" + side
+                                # 盘整背驰构成类第一类买卖点（第27课），其后可出类二类
+                                if buy:
+                                    self.b1, self.b1_lei = m + 1, True
+                                else:
+                                    self.s1, self.s1_lei = m + 1, True
 
         # 第二类：第一类买卖点后第一次回调不创新低/新高（第17、21课）
         prev1 = self.b1 if buy else self.s1
+        lei = "类" if (self.b1_lei if buy else self.s1_lei) else ""
         two = prev1 >= 0 and m + 1 == prev1 + 2 and s * P.p < s * z[prev1].p
 
         # 第三类：次级别离开中枢后，次级别回抽不回到 ZG/ZD（第20课）
@@ -397,9 +410,9 @@ class Level:
             three = q * z[m].p > q * e3 and q * z[m - 1].p < q * e3 and q * P.p > q * e3
 
         if two and three:
-            txt = "2/3" + side
+            txt = lei + "2/3" + side
         elif two:
-            txt = "2" + side
+            txt = lei + "2" + side
         elif three:
             txt = "3" + side
         if txt:
@@ -461,12 +474,14 @@ class ChanResult:
     signals: List[Signal] = field(default_factory=list)
 
 
-def analyze(high: Sequence[float], low: Sequence[float], close: Sequence[float], min_gap: int = 4) -> ChanResult:
+def analyze(
+    high: Sequence[float], low: Sequence[float], close: Sequence[float], min_gap: int = 4, strict: bool = False
+) -> ChanResult:
     """逐根K线运行，与 Pine 指标的计算顺序一致（不使用未来数据）"""
     area = macd_area_fn(close)
     eng = BiEngine(min_gap)
     seg = SegmentBuilder()
-    lb, ls = Level("笔", area), Level("段", area)
+    lb, ls = Level("笔", area, strict=strict), Level("段", area, strict=strict)
     seg_fed = 0
     last_ps = 0
     for i, (h, l) in enumerate(zip(high, low)):
