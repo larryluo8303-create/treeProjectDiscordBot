@@ -59,6 +59,7 @@ class ZS:
     dd: float
     cnt: int = 3  # 构成中枢的次级别走势段数；≥9 即升级（第33课）
     rel: int = 0  # 与前一中枢关系：1 上涨，-1 下跌，0 扩展/首个（第20课）
+    ex: bool = False  # 与前一中枢 [DD,GG] 重叠 → 中枢扩张（与趋势标准无关）
     done: bool = False
 
 
@@ -323,6 +324,9 @@ class Level:
                 c.i1 = m
                 c.cnt += 1
                 c.gg, c.dd = max(c.gg, hi), min(c.dd, lo)
+                if len(self.zss) >= 2:
+                    a = self.zss[-2]
+                    c.ex = c.dd <= a.gg and c.gg >= a.dd
                 if self.strict and len(self.zss) >= 2:
                     a = self.zss[-2]
                     if (c.rel == 1 and c.dd <= a.gg) or (c.rel == -1 and c.gg >= a.dd):
@@ -344,14 +348,15 @@ class Level:
             ls = [min(z[i].p, z[i + 1].p) for i in range(s, m + 1)]
             zg, zd, gg, dd = min(hs), max(ls), max(hs), min(ls)
             if zg > zd:
-                rel = 0
+                rel, ex = 0, False
                 if self.zss:
                     a = self.zss[-1]
+                    ex = dd <= a.gg and gg >= a.dd
                     if self.strict:
                         rel = 1 if dd > a.gg else (-1 if gg < a.dd else 0)
                     else:
                         rel = 1 if zd > a.zg else (-1 if zg < a.zd else 0)
-                self.zss.append(ZS(s, m, zg, zd, gg, dd, 3, rel))
+                self.zss.append(ZS(s, m, zg, zd, gg, dd, 3, rel, ex))
                 self.has_cur = True
             else:
                 self.search_from = s + 1

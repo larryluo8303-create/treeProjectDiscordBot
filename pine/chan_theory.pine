@@ -95,7 +95,8 @@ type ZS
     float gg
     float dd
     int   cnt         // 构成中枢的次级别走势段数
-    int   rel         // 与前一中枢的关系：1 上涨，-1 下跌，0 扩展/首个
+    int   rel         // 与前一中枢的关系：1 上涨，-1 下跌，0 扩展/首个（按所选趋势标准）
+    bool  ex          // 与前一中枢波动区间 [DD,GG] 重叠 → 中枢扩张（第20课，与趋势标准无关）
     bool  done
     box   bx
 
@@ -364,9 +365,11 @@ method drawZS(Level L, array<Pt> z, ZS c, int idx) =>
         if showZSText
             // 小字标注：级别、区间、与前一中枢的关系、段数
             string relTxt = c.rel == 1 ? "↑上涨" : c.rel == -1 ? "↓下跌" : idx == 0 ? "首个" : "扩展"
+            if c.ex and c.rel != 0
+                relTxt += "·扩张"
             string upTxt = c.cnt >= 9 ? " ≥9段升级" : " " + str.tostring(c.cnt) + "段"
             c.bx.set_text(L.tag + "中枢 " + str.tostring(c.zd, format.mintick) + "–" + str.tostring(c.zg, format.mintick) + " " + relTxt + upTxt)
-    if c.rel == 0
+    if c.ex
         L.hiZS(z, idx)
     L
 
@@ -378,6 +381,11 @@ f_rel(float zg, float zd, float gg, float dd, ZS pz) =>
 //（宽松标准用 ZG/ZD，中枢形成后不再变化）
 method relUpdate(Level L) =>
     int n = L.zss.size()
+    if n >= 2
+        ZS c = L.zss.get(n - 1)
+        ZS a = L.zss.get(n - 2)
+        // 中枢扩张（黄框）始终按 [DD,GG] 重叠判断，不受趋势标准开关影响
+        c.ex := c.dd <= a.gg and c.gg >= a.dd
     if strictTrend and n >= 2
         ZS c = L.zss.get(n - 1)
         ZS a = L.zss.get(n - 2)
@@ -428,10 +436,12 @@ method updateZS(Level L, array<Pt> z, int m) =>
             dd := na(dd) ? l : math.min(dd, l)
         if zg > zd
             int rel = 0
+            bool ex = false
             if L.zss.size() > 0
                 ZS pz = L.zss.get(L.zss.size() - 1)
                 rel := f_rel(zg, zd, gg, dd, pz)
-            ZS newZ = ZS.new(s, m, zg, zd, gg, dd, 3, rel, false)
+                ex := dd <= pz.gg and gg >= pz.dd
+            ZS newZ = ZS.new(s, m, zg, zd, gg, dd, 3, rel, ex, false)
             L.zss.push(newZ)
             L.hasCur := true
             L.drawZS(z, newZ, L.zss.size() - 1)
