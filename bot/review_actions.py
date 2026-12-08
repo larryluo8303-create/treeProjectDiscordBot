@@ -508,9 +508,11 @@ async def send_review_digest(bot, now: datetime) -> int:
     """DM the owner today's still-open reviews with buttons. Returns items sent."""
     if not digest_due(now):
         return 0
-    atomic_json_write(_DIGEST_STATE_FILE, {"last_day": now.astimezone(_ET).date().isoformat()})
+    today = now.astimezone(_ET).date().isoformat()
     pending = sorted(review_queue.get_pending(), key=lambda i: i.created_at)
     if not pending:
+        # Nothing to send: mark the day so the scheduler stops re-checking.
+        atomic_json_write(_DIGEST_STATE_FILE, {"last_day": today})
         return 0
     try:
         owner = await bot.fetch_user(OWNER_USER_ID)
@@ -522,5 +524,7 @@ async def send_review_digest(bot, now: datetime) -> int:
             await owner.send(text[:DISCORD_MAX_LENGTH], view=view)
     except Exception as exc:
         logger.warning("Failed to send review digest: %s", exc)
+        # No marker written: the scheduler retries on its next tick today.
         return 0
+    atomic_json_write(_DIGEST_STATE_FILE, {"last_day": today})
     return min(len(pending), _DIGEST_MAX_ITEMS)

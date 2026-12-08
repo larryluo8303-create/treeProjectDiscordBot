@@ -1,5 +1,7 @@
 """Tests for the confidence routing module."""
 
+import pytest
+
 from bot.confidence import is_fallback_answer, is_signal_query, parse_confidence, route_answer
 
 
@@ -225,6 +227,29 @@ class TestRouteAnswerImage:
             is_image=True,
         )
         assert result["action"] == "forward_to_owner"
+
+    @pytest.mark.parametrize("answer", [
+        "趋势转强，建议做多",
+        "短线偏多，可逢低买入",
+        "突破后可以入场，止损设下方",
+        "建議做空，跌破即走",
+        "Breakout confirmed, go long here",
+        "应该抄底了",
+    ])
+    def test_image_declarative_call_forwards(self, answer):
+        result = route_answer(
+            answer=answer, confidence=9, threshold=7,
+            context_count=0, question="", is_image=True,
+        )
+        assert result["action"] == "forward_to_owner"
+
+    def test_image_descriptive_levels_still_auto_reply(self):
+        result = route_answer(
+            answer="上方有压力位，下方有支撑位，成交量放大",
+            confidence=9, threshold=7,
+            context_count=0, question="", is_image=True,
+        )
+        assert result["action"] == "auto_reply"
 
     def test_image_signal_question_still_forwards(self):
         result = route_answer(
