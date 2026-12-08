@@ -28,6 +28,29 @@ _SIGNAL_QUERY_PATTERN = re.compile(
 )
 
 
+# Declarative trade calls ("趋势转强，建议做多", "可逢低买入", "go long").
+# Deliberately broad: a false positive only costs one owner review, while a
+# missed call would be auto-posted. Pure technical description (support /
+# resistance / volume) contains none of these trade-action words.
+_SIGNAL_STATEMENT_PATTERN = re.compile(
+    r"(做多|做空|买入|買入|卖出|賣出|买进|買進|卖掉|賣掉|入场|入場|进场|進場|"
+    r"开仓|開倉|建仓|建倉|加仓|加倉|减仓|減倉|清仓|清倉|平仓|平倉|抄底|"
+    r"逢低[买買吸]|逢高[卖賣减減]|低吸|追高|追涨|追漲|上车|上車|"
+    r"多单|多單|空单|空單|止损位|止損位|止盈位|"
+    r"买点|買點|卖点|賣點|信号|信號|訊号|讯号|訊號)"
+    r"|(?<![A-Za-z])(buy|sell|go\s+long|go\s+short|long\s+entry|short\s+entry|"
+    r"enter\s+(a\s+)?(long|short)|take\s+profit|stop[\s-]?loss)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def is_signal_statement(text: str) -> bool:
+    """True if text reads like a declarative buy/sell call (not just a question)."""
+    if not text:
+        return False
+    return bool(_SIGNAL_STATEMENT_PATTERN.search(text))
+
+
 def is_signal_query(question: str) -> bool:
     """True if the question is asking about a trade signal (buy/sell/entry/exit).
 
@@ -120,7 +143,7 @@ def route_answer(
         reason = "fallback answer — not sure, skip silently without replying"
     elif is_image:
         # Chart analysis: judged on its own confidence, not on KB retrieval.
-        if is_signal_query(answer):
+        if is_signal_query(answer) or is_signal_statement(answer):
             action = "forward_to_owner"
             reason = "image answer reads like a trade signal — owner must confirm"
         elif confidence < threshold:

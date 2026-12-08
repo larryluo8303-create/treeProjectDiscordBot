@@ -1,5 +1,7 @@
 """Tests for review actions: fallback, persistent buttons, digest, double-post guard."""
 
+import json
+import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -287,6 +289,41 @@ class TestSendDigest:
              patch.object(ra, "REVIEW_DIGEST_HOUR_ET", 20):
             assert await ra.send_review_digest(bot, now) == 0
         bot.fetch_user.assert_not_awaited()
+
+    async def test_fetch_user_failure_does_not_mark_day(self, queue):
+        _add(queue)
+        bot = MagicMock()
+        bot.fetch_user = AsyncMock(side_effect=RuntimeError("discord down"))
+        now = datetime(2026, 12, 7, 2, 0, tzinfo=timezone.utc)
+        with patch.object(ra, "REVIEW_DIGEST_ENABLED", True), \
+             patch.object(ra, "REVIEW_DIGEST_HOUR_ET", 20):
+            assert await ra.send_review_digest(bot, now) == 0
+            assert ra.digest_due(now) is True  # retried on next scheduler tick
+        assert not os.path.exists(ra._DIGEST_STATE_FILE)
+
+    async def test_send_failure_does_not_mark_day_then_retry_succeeds(self, queue):
+        _add(queue)
+        owner = MagicMock()
+        owner.send = AsyncMock(side_effect=[None, RuntimeError("boom")])
+        bot = MagicMock()
+        bot.fetch_user = AsyncMock(return_value=owner)
+        now = datetime(2026, 12, 7, 2, 0, tzinfo=timezone.utc)
+        with patch.object(ra, "REVIEW_DIGEST_ENABLED", True), \
+             patch.object(ra, "REVIEW_DIGEST_HOUR_ET", 20):
+            assert await ra.send_review_digest(bot, now) == 0
+            assert not os.path.exists(ra._DIGEST_STATE_FILE)
+            owner.send = AsyncMock()
+            assert await ra.send_review_digest(bot, now) == 1
+        with open(ra._DIGEST_STATE_FILE, encoding="utf-8") as f:
+            assert json.load(f)["last_day"] == "2026-12-06"
+
+    async def test_nothing_pending_still_marks_day(self, queue):
+        bot = MagicMock()
+        now = datetime(2026, 12, 7, 2, 0, tzinfo=timezone.utc)
+        with patch.object(ra, "REVIEW_DIGEST_ENABLED", True), \
+             patch.object(ra, "REVIEW_DIGEST_HOUR_ET", 20):
+            assert await ra.send_review_digest(bot, now) == 0
+            assert ra.digest_due(now) is False
 
 
 # ── Regression tests for code-review findings ────────────────────────────────
