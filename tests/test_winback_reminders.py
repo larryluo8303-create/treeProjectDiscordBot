@@ -9,11 +9,9 @@ from bot import renewal_reminder_cog as cog_mod
 from bot import renewal_reminders as rr
 from bot.renewal_reminders import (
     OPTOUT_LINE,
-    add_optout,
     build_message,
     build_winback_message,
     due_winbacks,
-    is_optout_command,
     load_optout,
     mark_sent,
     sent_key,
@@ -139,23 +137,25 @@ def test_build_message_unchanged_by_helper_refactor():
 
 # ── 退订 ──────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("text", ["STOP", " stop ", "Unsubscribe", "退订", "取消订阅\n"])
-def test_optout_command_positive(text):
-    assert is_optout_command(text)
+def test_load_optout_union(tmp_path, monkeypatch):
+    own = tmp_path / "optout.json"
+    own.write_text('{"discord_ids": [123]}')
+    trial = tmp_path / "trial30.json"
+    trial.write_text('{"opt_out": ["456"], "claimed": {}}')
+    monkeypatch.setattr(rr, "TRIAL30_STATE_FILE", str(trial))
+    assert load_optout(str(own)) == {"123", "456"}
 
 
-@pytest.mark.parametrize("text", ["stop asking 价格", "请退订我", "", None, "不要停", "stops"])
-def test_optout_command_negative(text):
-    assert not is_optout_command(text)
-
-
-def test_optout_roundtrip(tmp_path):
-    p = str(tmp_path / "optout.json")
-    assert load_optout(p) == set()
-    add_optout(123, p)
-    assert add_optout("456", p) == {"123", "456"}
-    assert load_optout(p) == {"123", "456"}
-    assert json.loads((tmp_path / "optout.json").read_text())["discord_ids"] == ["123", "456"]
+def test_load_optout_trial_file_corrupt_or_missing(tmp_path, monkeypatch):
+    own = tmp_path / "optout.json"
+    own.write_text('{"discord_ids": ["1"]}')
+    trial = tmp_path / "trial30.json"
+    monkeypatch.setattr(rr, "TRIAL30_STATE_FILE", str(trial))
+    assert load_optout(str(own)) == {"1"}  # 不存在
+    trial.write_text("{not json")
+    assert load_optout(str(own)) == {"1"}
+    trial.write_text('{"opt_out": "x"}')
+    assert load_optout(str(own)) == {"1"}
 
 
 def test_optout_corrupt_file_is_empty(tmp_path):
@@ -190,6 +190,7 @@ class _FakeBot:
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(rr, "SENT_FILE", str(tmp_path / "sent.json"))
     monkeypatch.setattr(rr, "OPTOUT_FILE", str(tmp_path / "optout.json"))
+    monkeypatch.setattr(rr, "TRIAL30_STATE_FILE", str(tmp_path / "trial30.json"))
     monkeypatch.setattr(rr, "SUBSCRIPTIONS_FILE", str(tmp_path / "subs.json"))
     monkeypatch.setattr(cog_mod, "_SEND_INTERVAL", 0)
     monkeypatch.setattr(cog_mod, "_credit_balance", lambda sub: 0.0)
@@ -245,28 +246,3 @@ async def test_winback_flag_off(env, monkeypatch):
     sink = []
     summary = await cog_mod.RenewalReminderCog(_FakeBot(sink)).run_once()
     assert summary["winback_due"] == 0 and sink == []
-
-
-async def test_dm_optout_listener(env):
-    sent = []
-
-    class _Author:
-        id, bot = 77, False
-
-        async def send(self, text):
-            sent.append(text)
-
-    def msg(content, guild=None, author=None):
-        return SimpleNamespace(content=content, guild=guild, author=author or _Author())
-
-    cog = cog_mod.RenewalReminderCog(_FakeBot([]))
-    await cog.on_message(msg("你好"))                    # 普通 DM：放行
-    await cog.on_message(msg("STOP", guild=object()))    # 群消息：忽略
-    assert sent == [] and load_optout() == set()
-    await cog.on_message(msg("stop"))
-    assert load_optout() == {"77"} and sent == [cog_mod.OPTOUT_CONFIRM]
-    await cog.on_message(msg("退订"))                    # 幂等：不再回复
-    assert sent == [cog_mod.OPTOUT_CONFIRM]
-    botauthor = SimpleNamespace(id=5, bot=True)
-    await cog.on_message(msg("STOP", author=botauthor))
-    assert load_optout() == {"77"}

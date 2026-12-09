@@ -27,21 +27,17 @@ from discord.ext import commands, tasks
 from bot import credit
 from bot.renewal_reminders import (
     active_promo,
-    add_optout,
     build_message,
     build_my_membership_message,
     build_winback_message,
     due_reminders,
     due_winbacks,
     find_subscriptions,
-    is_optout_command,
     load_optout,
     load_sent,
     load_subscriptions,
     mark_sent,
 )
-
-OPTOUT_CONFIRM = "已退订，之后不会再收到 bigTreeSignal 会员提醒。如需恢复，私信群主即可。"
 
 logger = logging.getLogger(__name__)
 
@@ -93,23 +89,6 @@ class RenewalReminderCog(commands.Cog):
 
     def cog_unload(self) -> None:
         self._reminder_loop.cancel()
-
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message) -> None:
-        """DM 退订：只处理私信里整条就是退订词的消息，其余一律放行。"""
-        if message.guild is not None or message.author.bot:
-            return
-        if not is_optout_command(message.content):
-            return
-        uid = str(message.author.id)
-        if uid in load_optout():
-            return  # 已退订：不再回复，避免循环对话
-        add_optout(uid)
-        logger.info("renewal: user %s opted out of membership reminders", uid)
-        try:
-            await message.author.send(OPTOUT_CONFIRM)
-        except Exception as exc:
-            logger.info("renewal: opt-out confirm to %s failed: %s", uid, exc)
 
     @app_commands.command(
         name="my_membership", description="查看我的 bigTreeSignal 会员到期时间"

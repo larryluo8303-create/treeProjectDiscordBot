@@ -182,7 +182,8 @@ WINBACK_STAGES: list[tuple[int, str]] = [(3, "刚过期"), (14, "两周"), (30, 
 
 OPTOUT_FILE = data_path(os.getenv("RENEWAL_OPTOUT_FILE", "data/renewal_optout.json"))
 OPTOUT_LINE = "如不想再收到会员提醒，回复 STOP 或「退订」即可，之后不会再发。"
-_OPTOUT_COMMANDS = {"stop", "unsubscribe", "退订", "取消订阅"}
+# 试用系统（trial_cog）的全域 DM STOP 名单；只读，退订回复由 trial_cog 统一处理。
+TRIAL30_STATE_FILE = data_path(os.getenv("TRIAL30_STATE_FILE", "data/trial30.json"))
 
 
 def due_winbacks(
@@ -298,36 +299,28 @@ def build_winback_message(
 
 # ── 退订名单 ──────────────────────────────────────────────────────────────
 
-def load_optout(path: str | None = None) -> set[str]:
-    """读退订名单（{"discord_ids": [...]}）；不存在/损坏返回空集。"""
+def _read_ids(path: str, key: str) -> set[str]:
+    """读 JSON 对象里的 id 列表；不存在/损坏/结构不对返回空集。"""
     try:
-        with open(path or OPTOUT_FILE, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (FileNotFoundError, OSError):
         return set()
     except Exception as exc:
-        logger.warning("renewal: optout file unreadable: %s", exc)
+        logger.warning("renewal: optout source %s unreadable: %s", path, exc)
         return set()
-    ids = data.get("discord_ids") if isinstance(data, dict) else None
+    ids = data.get(key) if isinstance(data, dict) else None
     if not isinstance(ids, list):
         return set()
     return {str(i) for i in ids}
 
 
-def add_optout(discord_id: int | str, path: str | None = None) -> set[str]:
-    """加入退订名单并落盘，返回最新名单。"""
-    ids = load_optout(path)
-    ids.add(str(discord_id))
-    atomic_json_write(
-        path or OPTOUT_FILE, {"discord_ids": sorted(ids)},
-        ensure_ascii=False, indent=2,
+def load_optout(path: str | None = None) -> set[str]:
+    """退订并集：自有名单 {"discord_ids": [...]}（管理员可手工添加）
+    + 试用系统 data/trial30.json 的 opt_out（用户回复 STOP 写入）。"""
+    return _read_ids(path or OPTOUT_FILE, "discord_ids") | _read_ids(
+        TRIAL30_STATE_FILE, "opt_out"
     )
-    return ids
-
-
-def is_optout_command(text: str | None) -> bool:
-    """整条消息就是退订词才算（避免误伤正常聊天）。"""
-    return (text or "").strip().casefold() in _OPTOUT_COMMANDS
 
 
 # ── 会员自查到期时间（/my_membership） ────────────────────────────────────
