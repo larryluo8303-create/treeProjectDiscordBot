@@ -167,8 +167,63 @@ def build_message(
         f"**{sub.get('end_date')}** 到期（还有 {days_left} 天）。",
         "续订从原到期日顺延，不会浪费已付的时间。",
     ]
-    # 价格口径（用户 2026-11-28 定）：Full 会员只发 Full 价格、不发 ETF 价格；
-    # ETF 会员两个版本都发（留升级路径）。
+    lines += _price_lines(
+        sub, promo, credit_balance, "续费时可直接抵扣（用 /my_credit 可随时查询）。"
+    )
+    lines.append("续订方式：直接回复这条私信，或私信群主，支持 PayPal / 微信 / 支付宝。")
+    return "\n".join(lines)
+
+
+# ── 过期召回（winback） ───────────────────────────────────────────────────
+
+# (过期天数门槛, 中文标签)，从小到大。台账里用负数 threshold 记
+# （sent_key(sub, -stage)），与到期前提醒的正数门槛互不冲突。
+WINBACK_STAGES: list[tuple[int, str]] = [(3, "刚过期"), (14, "两周"), (30, "最后提醒")]
+
+OPTOUT_FILE = data_path(os.getenv("RENEWAL_OPTOUT_FILE", "data/renewal_optout.json"))
+OPTOUT_LINE = "如不想再收到会员提醒，回复 STOP 或「退订」即可，之后不会再发。"
+_OPTOUT_COMMANDS = {"stop", "unsubscribe", "退订", "取消订阅"}
+
+
+def due_winbacks(
+    subs: list[dict],
+    sent_state: dict,
+    today: date,
+    opted_out: set[str] | None = None,
+) -> list[dict]:
+    """算出本次应发的过期召回：[{sub, stage, days_expired}]。
+
+    - 未过期或过期不满 3 天跳过；
+    - 每位会员每轮最多一条：已达到且未发过的最大 stage（不补发轰炸）；
+    - 无 discord_id / 在退订名单 / end_date 无法解析的跳过。
+    """
+    opted_out = opted_out or set()
+    due: list[dict] = []
+    for sub in subs:
+        did = sub.get("discord_id")
+        if not did or str(did) in opted_out:
+            continue
+        try:
+            end = date.fromisoformat(str(sub.get("end_date") or ""))
+        except ValueError:
+            continue
+        days_expired = (today - end).days
+        if days_expired < WINBACK_STAGES[0][0]:
+            continue
+        # 只看已达到的最大 stage：它发过（无论成败）就不再发，更小的 stage
+        # 也不会事后补发（否则 14 发完第二天会回头补 3）。
+        stage = max(s for s, _label in WINBACK_STAGES if s <= days_expired)
+        if sent_key(sub, -stage) not in sent_state:
+            due.append({"sub": sub, "stage": stage, "days_expired": days_expired})
+    return due
+
+
+def _price_lines(
+    sub: dict, promo: dict | None, credit_balance: float, credit_hint: str
+) -> list[str]:
+    """价格 / 促销 / credit 余额行。口径同 build_message（Full 只发 Full 价，
+    ETF 发两版；促销期带全价表 + 返 credit；平时只报 1 年价）。"""
+    lines: list[str] = []
     is_full = (sub.get("version") or "").strip().lower() == "full"
     full_price_str = (
         f"Full 版 1年 ${_fmt(FULL_PRICES[1])} / 2年 ${_fmt(FULL_PRICES[2])} / "
@@ -185,21 +240,94 @@ def build_message(
             f"现在续订返 {promo['credit_back']}% credit"
             "（可积累、不过期，可用于续费/升级）。"
         )
+    elif is_full:
+        lines.append(f"📌 续订价格：Full 版 ${_fmt(FULL_PRICES[1])}/年。")
     else:
-        if is_full:
-            lines.append(f"📌 续订价格：Full 版 ${_fmt(FULL_PRICES[1])}/年。")
-        else:
-            lines.append(
-                f"📌 续订价格：ETF 版 ${_fmt(ETF_PRICES[1])}/年 · "
-                f"Full 版 ${_fmt(FULL_PRICES[1])}/年。"
-            )
+        lines.append(
+            f"📌 续订价格：ETF 版 ${_fmt(ETF_PRICES[1])}/年 · "
+            f"Full 版 ${_fmt(FULL_PRICES[1])}/年。"
+        )
     if credit_balance and credit_balance > 0:
         lines.append(
-            f"💰 你现有 credit 余额 **${credit_balance:.2f}**，"
-            "续费时可直接抵扣（用 /my_credit 可随时查询）。"
+            f"💰 你现有 credit 余额 **${credit_balance:.2f}**，{credit_hint}"
         )
-    lines.append("续订方式：直接回复这条私信，或私信群主，支持 PayPal / 微信 / 支付宝。")
+    return lines
+
+
+def build_winback_message(
+    sub: dict,
+    stage: int,
+    days_expired: int,
+    promo: dict | None,
+    credit_balance: float,
+) -> str:
+    """生成过期召回 DM 文案（纯文本）。stage ∈ WINBACK_STAGES。"""
+    version_name = VERSION_NAMES.get((sub.get("version") or "").strip().lower(), "ETF 版")
+    end_date = sub.get("end_date")
+    renew_how = "续订方式：直接回复这条私信，或私信群主，支持 PayPal / 微信 / 支付宝。"
+    lines = ["🌳 **bigTreeSignal 会员提醒**"]
+    if stage >= 30:
+        lines += [
+            f"你好，你的 bigTreeSignal {version_name} 信号订阅已于 "
+            f"**{end_date}** 到期（{days_expired} 天前）。",
+            "⚠️ 这是最后一次提醒，之后不会再为此事打扰你。",
+            "续订从原到期日顺延，不会浪费已付的时间。",
+        ]
+        credit_hint = "续费时可直接抵扣。"
+    elif stage >= 14:
+        lines += [
+            f"你好，你的 bigTreeSignal {version_name} 信号订阅已于 "
+            f"**{end_date}** 到期（{days_expired} 天前）。",
+            "这两周的信号与行情你都没能跟上，想继续跟进的话现在续订就行。",
+            "续订从原到期日顺延，不会浪费已付的时间。",
+        ]
+        credit_hint = "续费时可直接抵扣（用 /my_credit 可随时查询）。"
+    else:
+        lines += [
+            f"你好，你的 bigTreeSignal {version_name} 信号订阅已于 "
+            f"**{end_date}** 到期（{days_expired} 天前），"
+            "会员频道和信号权限已经停了。",
+            "续订从原到期日顺延，不会浪费已付的时间；现在续上可以无缝衔接。",
+        ]
+        credit_hint = "续费时可直接抵扣。"
+    lines += _price_lines(sub, promo, credit_balance, credit_hint)
+    lines.append(renew_how)
+    lines.append(OPTOUT_LINE)
     return "\n".join(lines)
+
+
+# ── 退订名单 ──────────────────────────────────────────────────────────────
+
+def load_optout(path: str | None = None) -> set[str]:
+    """读退订名单（{"discord_ids": [...]}）；不存在/损坏返回空集。"""
+    try:
+        with open(path or OPTOUT_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, OSError):
+        return set()
+    except Exception as exc:
+        logger.warning("renewal: optout file unreadable: %s", exc)
+        return set()
+    ids = data.get("discord_ids") if isinstance(data, dict) else None
+    if not isinstance(ids, list):
+        return set()
+    return {str(i) for i in ids}
+
+
+def add_optout(discord_id: int | str, path: str | None = None) -> set[str]:
+    """加入退订名单并落盘，返回最新名单。"""
+    ids = load_optout(path)
+    ids.add(str(discord_id))
+    atomic_json_write(
+        path or OPTOUT_FILE, {"discord_ids": sorted(ids)},
+        ensure_ascii=False, indent=2,
+    )
+    return ids
+
+
+def is_optout_command(text: str | None) -> bool:
+    """整条消息就是退订词才算（避免误伤正常聊天）。"""
+    return (text or "").strip().casefold() in _OPTOUT_COMMANDS
 
 
 # ── 会员自查到期时间（/my_membership） ────────────────────────────────────
