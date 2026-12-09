@@ -731,9 +731,20 @@ def _env_bool(key: str, default: str) -> bool:
 #   * draft confidence >= REVIEW_FALLBACK_MIN_CONFIDENCE and not a signal question
 #     -> post the draft with an "AI, not yet reviewed" label
 #   * otherwise -> post a short holding reply; the item stays open for the owner
+# Rule: only answers that reach the direct auto-reply bar (CONFIDENCE_THRESHOLD)
+# may reach the channel without owner approval. The fallback draft bar must
+# never be lower than CONFIDENCE_THRESHOLD, so it defaults to it; a draft that
+# was forwarded for review because it fell below the bar only ever gets the
+# holding reply and stays pending. Nothing is posted before the timeout.
+# The floor is enforced in code, not by convention: the parsed value is clamped
+# with max(value, CONFIDENCE_THRESHOLD), so an env override below the threshold
+# cannot reopen the bypass (fallback_kind clamps again at call time).
 REVIEW_FALLBACK_ENABLED: bool = _env_bool("REVIEW_FALLBACK_ENABLED", "true")
 REVIEW_FALLBACK_MINUTES: float = float(os.getenv("REVIEW_FALLBACK_MINUTES", "30"))
-REVIEW_FALLBACK_MIN_CONFIDENCE: int = int(os.getenv("REVIEW_FALLBACK_MIN_CONFIDENCE", "5"))
+REVIEW_FALLBACK_MIN_CONFIDENCE: int = max(
+    int(os.getenv("REVIEW_FALLBACK_MIN_CONFIDENCE", str(CONFIDENCE_THRESHOLD))),
+    CONFIDENCE_THRESHOLD,
+)
 # Questions older than this get no fallback (a reply hours later is not useful).
 REVIEW_FALLBACK_MAX_AGE_HOURS: float = float(os.getenv("REVIEW_FALLBACK_MAX_AGE_HOURS", "6"))
 REVIEW_FALLBACK_AI_LABEL: str = os.getenv(

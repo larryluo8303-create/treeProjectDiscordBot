@@ -44,7 +44,9 @@ def _add(q, *, question="大盘怎么看?", draft="偏强震荡", confidence=6,
 
 class TestFallbackKind:
     def test_confident_plain_answer_is_posted(self, queue):
-        assert ra.fallback_kind(_add(queue, confidence=6), min_confidence=5) == "auto_posted"
+        # at the direct-reply bar (CONFIDENCE_THRESHOLD=7) a plain answer is posted
+        item = _add(queue, confidence=7, reason="confidence 7 < threshold 8")
+        assert ra.fallback_kind(item, min_confidence=5) == "auto_posted"
 
     def test_low_confidence_gets_holding(self, queue):
         assert ra.fallback_kind(_add(queue, confidence=3), min_confidence=5) == "holding"
@@ -57,6 +59,33 @@ class TestFallbackKind:
         item = _add(queue, confidence=9, reason="high-risk signal detected by guardrails")
         assert ra.fallback_kind(item, min_confidence=5) == "holding"
 
+    def test_below_direct_reply_threshold_gets_holding(self, queue):
+        # forwarded for "confidence 7 < threshold 8": must never be auto-posted
+        item = _add(queue, confidence=7, reason="confidence 7 < threshold 8")
+        assert ra.fallback_kind(item, min_confidence=8) == "holding"
+
+    def test_low_min_confidence_override_cannot_bypass_threshold(self, queue, monkeypatch):
+        # review-flagged bypass: caller passes a floor below CONFIDENCE_THRESHOLD
+        monkeypatch.setattr(ra, "CONFIDENCE_THRESHOLD", 8)
+        item = _add(queue, confidence=7, reason="confidence 7 < threshold 8")
+        assert ra.fallback_kind(item, min_confidence=5) == "holding"
+
+    def test_default_min_confidence_follows_direct_reply_threshold(self):
+        from bot.config import CONFIDENCE_THRESHOLD, REVIEW_FALLBACK_MIN_CONFIDENCE
+        assert REVIEW_FALLBACK_MIN_CONFIDENCE >= CONFIDENCE_THRESHOLD
+
+    @pytest.mark.parametrize("reason", [
+        "no relevant context found",
+        "best context distance too high",
+    ])
+    def test_context_problem_gets_holding_even_if_confident(self, queue, reason):
+        item = _add(queue, confidence=9, reason=reason)
+        assert ra.fallback_kind(item, min_confidence=5) == "holding"
+
+    def test_at_threshold_confidence_reason_is_posted(self, queue):
+        item = _add(queue, confidence=8, reason="confidence 8 < threshold 9")
+        assert ra.fallback_kind(item, min_confidence=8) == "auto_posted"
+
     def test_empty_draft_gets_holding(self, queue):
         assert ra.fallback_kind(_add(queue, draft="", confidence=9)) == "holding"
 
@@ -66,7 +95,7 @@ class TestRunFallbacks:
     async def test_posts_ai_labelled_draft_and_resolves(self, queue, monkeypatch):
         post = AsyncMock(return_value=True)
         monkeypatch.setattr(ra, "post_reply", post)
-        item = _add(queue, confidence=6, age=3600)
+        item = _add(queue, confidence=10, age=3600)
         with patch.object(ra, "REVIEW_FALLBACK_ENABLED", True), \
              patch.object(ra, "REVIEW_FALLBACK_MINUTES", 30):
             assert await ra.run_fallbacks(MagicMock()) == 1
@@ -142,7 +171,7 @@ class TestActions:
 
     async def test_approve_after_auto_fallback_is_refused(self, queue, monkeypatch):
         monkeypatch.setattr(ra, "post_reply", AsyncMock(return_value=True))
-        item = _add(queue, age=3600)
+        item = _add(queue, confidence=10, age=3600)
         with patch.object(ra, "REVIEW_FALLBACK_ENABLED", True):
             await ra.run_fallbacks(MagicMock())
         assert await ra.approve(MagicMock(), item.id) is None
