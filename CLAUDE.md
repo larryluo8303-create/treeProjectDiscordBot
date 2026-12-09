@@ -41,6 +41,7 @@ Chinese docs mirror the English ones under `docs/zh/`.
 | `app-client/` | Expo member app |
 | `web-client/` | Vite + React + Tailwind member web app |
 | `scripts/` | One-off tools (backtests, PDF guide, resend summaries) |
+| `quant-lab/` | AI Quant Lab research, separate from the bot; `quant-lab/README.md` holds the phase status and research log |
 | `tests/` | pytest suite (`asyncio_mode = auto`) |
 | `data/` | JSON runtime state (queues, stats, summaries, promos) |
 
