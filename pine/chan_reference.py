@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import random
 import sys
@@ -75,7 +76,7 @@ class Signal:
     price: float
     stop: float = float("nan")  # 理论止损位（见 Level._eval_signals）
     note: str = ""  # 小字说明：3买/3卖参考中枢、穿越、第44课条件、中枢扩张、区间套等
-    target: float = float("nan")  # 第29课：趋势背驰后至少回到最后中枢（1买 → ZD，1卖 → ZG）
+    target: float = float("nan")  # 第29课：背驰后的反弹一定触及最后中枢的 DD（1卖后的回落触及 GG）
 
 
 # ═══════════════════════════ 笔：包含 → 分型 → 笔 ═══════════════════════════
@@ -91,6 +92,31 @@ class BiEngine:
         self.k_count = 0
         self.pts: List[Pt] = []  # 笔端点；最后一个可能继续延伸
         self.last_fx: Optional[Pt] = None
+        # 全部合并K线的高低点及其所在原始K线：第77课回退时要用
+        self.kh: List[float] = []
+        self.kl: List[float] = []
+        self.khb: List[int] = []
+        self.klb: List[int] = []
+        self.lock = -1  # 序号不超过 lock 的端点已交给中枢 / 线段，不能再回退
+        self.rolled = 0  # 本根K线回退（删掉）的端点数
+
+    def _ext(self, k0: int, k1: int, top: bool) -> Tuple[int, float]:
+        """合并K线 (k0, k1) 之间（不含两端）的最高点(top)或最低点：(序号, 价格)；没有则 (-1, nan)"""
+        best, bv = -1, float("nan")
+        for j in range(k0 + 1, k1):
+            v = self.kh[j] if top else self.kl[j]
+            if best < 0 or (v > bv if top else v < bv):
+                best, bv = j, v
+        return best, bv
+
+    def _try_push(self, f: Pt) -> None:
+        """f 与最后一个端点异类：能成笔就作为新端点"""
+        lp = self.pts[-1]
+        # 间隔足够；顶分型最高K线的区间要有一部分高于底分型最低K线的区间（第77课）
+        far_enough = f.k - lp.k >= self.min_gap
+        price_ok = f.p > lp.o if f.is_top else f.p < lp.o
+        if far_enough and price_ok:
+            self.pts.append(f)
 
     def _add_fx(self, f: Pt) -> None:
         self.last_fx = f
@@ -98,21 +124,43 @@ class BiEngine:
             self.pts.append(f)
             return
         lp = self.pts[-1]
-        if f.is_top == lp.is_top:
-            # 同类分型：顶取更高、底取更低（笔延伸）
-            if (f.is_top and f.p > lp.p) or (not f.is_top and f.p < lp.p):
-                self.pts[-1] = f
-        else:
-            # 异类分型：间隔足够，且顶分型最高K线的区间要有一部分高于底分型最低K线的区间（第77课）
-            far_enough = f.k - lp.k >= self.min_gap
-            price_ok = f.p > lp.o if f.is_top else f.p < lp.o
-            if far_enough and price_ok:
-                self.pts.append(f)
+        if f.is_top != lp.is_top:
+            self._try_push(f)
+            return
+        if not (f.p > lp.p if f.is_top else f.p < lp.p):
+            return
+        # 同类分型更极端：这一笔要延伸到 f（顶取更高、底取更低）。
+        # 第77课：“一个底不经过一个顶后就有一个更低的底，这是最典型的笔没完成的情况。”
+        # 若 lp 之后出现过比这一笔起点 pp 更低的底，就不能直接延伸：上一笔其实没有完成，
+        # 删掉 lp，把 pp 换成那个更低的底，f 再与它重新成笔
+        n = len(self.pts)
+        if n >= 3 and n - 2 > self.lock:
+            pp, x = self.pts[-2], self.pts[-3]
+            j, v = self._ext(lp.k, f.k, not f.is_top)
+            if j >= 0 and (v < pp.p if f.is_top else v > pp.p):
+                nb = Pt(not f.is_top, v, self.klb[j] if f.is_top else self.khb[j], j, self.kh[j] if f.is_top else self.kl[j])
+                # 删掉 lp 后，x 仍须是 x→nb 这一笔起点处的极值（中间不能有越过 x 的K线），
+                # 两端也仍要满足成笔的价格条件
+                j2, v2 = self._ext(x.k, j, f.is_top)
+                x_ok = j2 < 0 or (v2 <= x.p if f.is_top else v2 >= x.p)
+                top, bot = (x, nb) if f.is_top else (nb, x)
+                if x_ok and top.p > bot.o and bot.p < top.o:
+                    self.pts.pop()
+                    self.pts[-1] = nb
+                    self.rolled += 1
+                    self._try_push(f)
+                    return
+        self.pts[-1] = f
 
     def update(self, i: int, hi: float, lo: float) -> None:
+        self.rolled = 0
         if not self.ks:
             self.ks.append(KBar(hi, lo, i, i, 1))
             self.k_count = 1
+            self.kh.append(hi)
+            self.kl.append(lo)
+            self.khb.append(i)
+            self.klb.append(i)
             return
         lk = self.ks[-1]
         if (hi <= lk.h and lo >= lk.l) or (hi >= lk.h and lo <= lk.l):
@@ -129,7 +177,12 @@ class BiEngine:
                 if lo < lk.l:
                     lk.lb = i
                 lk.h, lk.l = min(lk.h, hi), min(lk.l, lo)
+            self.kh[-1], self.kl[-1], self.khb[-1], self.klb[-1] = lk.h, lk.l, lk.hb, lk.lb
             return
+        self.kh.append(hi)
+        self.kl.append(lo)
+        self.khb.append(i)
+        self.klb.append(i)
         self.ks.append(KBar(hi, lo, i, i, 1 if hi > lk.h else -1))
         self.k_count += 1
         self.ks = self.ks[-3:]
@@ -145,6 +198,10 @@ class BiEngine:
         if not self.pts:
             return 0, 0
         lp = self.pts[-1]
+        kc = self.ks[-1]
+        # 价格已越过最后一个端点：这一笔还在延伸，只是新的分型还没出现
+        if (kc.h > lp.p) if lp.is_top else (kc.l < lp.p):
+            return (1 if lp.is_top else -1), 1
         age = self.k_count - 1 - lp.k
         opp_fx = (
             self.last_fx is not None
@@ -294,6 +351,15 @@ class SegmentBuilder:
 AreaFn = Callable[[int, int, bool], Optional[float]]
 
 
+def _lvl(cnt: int) -> int:
+    """中枢相对本层的级别：延伸到 9 段升一级，27 段再升一级（第33课）"""
+    lv = 0
+    while cnt >= 9:
+        cnt //= 3
+        lv += 1
+    return lv
+
+
 class Level:
     """一个递归层级：对一条“次级别走势”折线计算中枢、走势类型与买卖点"""
 
@@ -304,9 +370,10 @@ class Level:
         pan_bei: bool = True,
         strict: bool = False,
         div_mode: str = "area_or_dif",
-        need3: bool = False,
+        need3: bool = True,
         zero_axis: bool = False,
         small_ratio: float = 0.5,
+        track: bool = False,
     ):
         # strict=True：前后中枢 [DD,GG] 都不重叠才算趋势（第20课 中枢中心定理二）；
         #       False：[ZD,ZG] 不重叠即可（宽松，常见于缠论软件），此时遇到 [DD,GG] 重叠会在1买上注明
@@ -317,7 +384,8 @@ class Level:
         self.div_mode = div_mode
         self.dif_ext = getattr(area, "dif_ext", None)
         self.dif_at = getattr(area, "dif_at", None)
-        self.need3 = need3  # 第37课：c 段必须包含对 B 中枢的第三类买卖点
+        # 第37课：c 段必须包含对 B 中枢的第三类买卖点，否则按 B 的盘整背驰处理
+        self.need3 = need3
         self.zero_axis = zero_axis  # 第15、24课：B 中枢把黄白线拉回 0 轴附近，一买在 0 轴下形成
         self.pan_bei = pan_bei
         # 小转大：创新低后的第一笔反弹至少收回最后一段下跌的比例才算次级别已转折；1.0 = 必须越过那一段的起点
@@ -340,15 +408,51 @@ class Level:
         self.u_t = -1  # 已标记的那次回调起点（离开段的极值点）
         self.u_sig: Optional[Signal] = None
         self.signals: List[Signal] = []
+        # 第44课：第一类买卖点之前的最后一个中枢 c`；它出现第三类买卖点，是小级别转折引发大级别转折的必要条件
+        # (中枢序号, ZD, ZG, 1买低点 / 1卖高点)；再跌破 1买低点即停止跟踪
+        self.b44: Optional[Tuple[int, float, float, float]] = None
+        self.s44: Optional[Tuple[int, float, float, float]] = None
+        # 第77课回退笔端点时，撤回最后一段走势的处理（只有笔层级需要）
+        self.track = track
+        self.snap = None
 
     # —— f2：依次处理已完成的次级别走势 ——
     def process(self, z: Sequence[Pt], last: int) -> None:
         while self.next_move <= last - 1:
-            m = self.next_move
-            self._eval_signals(z, m)  # 用处理该走势之前的中枢状态判断
-            self._update_zs(z, m)
-            self._upgraded_third(z, m)
-            self.next_move += 1
+            if self.track:
+                self.snap = self.snapshot()
+            self.step(z, self.next_move)
+
+    def step(self, z: Sequence[Pt], m: int) -> None:
+        self._eval_signals(z, m)  # 用处理该走势之前的中枢状态判断
+        self._update_zs(z, m)
+        self._upgraded_third(z, m)
+        self.next_move += 1
+
+    _NOT_SCALAR = ("zss", "signals", "area", "dif_ext", "dif_at", "snap")
+
+    def snapshot(self):
+        """记下处理下一段走势之前的状态，供 undo 撤回"""
+        sc = {k: v for k, v in self.__dict__.items() if k not in self._NOT_SCALAR}
+        cur = copy.copy(self.zss[-1]) if self.zss else None
+        u = (self.u_sig, self.u_sig.bar, self.u_sig.price) if self.u_sig is not None else None
+        return sc, len(self.zss), cur, len(self.signals), u
+
+    def undo(self, snap=None) -> bool:
+        """撤回到 snapshot 时的状态：删掉之后产生的中枢与买卖点，恢复被改动的中枢"""
+        snap = snap if snap is not None else self.snap
+        if snap is None:
+            return False
+        sc, n, cur, ns, u = snap
+        del self.signals[ns:]
+        del self.zss[n:]
+        if cur is not None:
+            self.zss[n - 1].__dict__.update(cur.__dict__)
+        if u is not None:
+            u[0].bar, u[0].price = u[1], u[2]
+        self.__dict__.update(sc)
+        self.snap = None
+        return True
 
     def _upgraded_third(self, z: Sequence[Pt], m: int) -> None:
         """升级中枢的第三类买卖点（第20、33课）。
@@ -401,6 +505,12 @@ class Level:
         elif self.u_state == 1:
             self.u_state = 2
 
+    def _rel(self, zg: float, zd: float, gg: float, dd: float, a: ZS) -> int:
+        """与前一中枢的关系：1 上涨，-1 下跌，0 扩展（第20课 中枢中心定理二）"""
+        if self.strict:
+            return 1 if dd > a.gg else (-1 if gg < a.dd else 0)
+        return 1 if zd > a.zg else (-1 if zg < a.zd else 0)
+
     def _update_zs(self, z: Sequence[Pt], m: int) -> None:
         lo = min(z[m].p, z[m + 1].p)
         hi = max(z[m].p, z[m + 1].p)
@@ -425,6 +535,11 @@ class Level:
                     c.cnt -= 1
                     ps = [z[i].p for i in range(c.i0, c.i1 + 2)]
                     c.gg, c.dd = max(ps), min(ps)
+                    # 去掉离开段后，扩张标记与趋势关系都要按新的 GG/DD 重算
+                    if len(self.zss) >= 2:
+                        a = self.zss[-2]
+                        c.ex = c.dd <= a.gg and c.gg >= a.dd
+                        c.rel = self._rel(c.zg, c.zd, c.gg, c.dd, a)
                 c.done = True
                 self.has_cur = False
                 # 回抽段 m 与离开段反向，正是下一个中枢应有的第一段
@@ -440,10 +555,7 @@ class Level:
                 if self.zss:
                     a = self.zss[-1]
                     ex = dd <= a.gg and gg >= a.dd
-                    if self.strict:
-                        rel = 1 if dd > a.gg else (-1 if gg < a.dd else 0)
-                    else:
-                        rel = 1 if zd > a.zg else (-1 if zg < a.zd else 0)
+                    rel = self._rel(zg, zd, gg, dd, a)
                 self.zss.append(ZS(s, m, zg, zd, gg, dd, 3, rel, ex))
                 self.has_cur = True
             else:
@@ -482,6 +594,8 @@ class Level:
         返回 (kind, note, candidate)：kind 为 "1" / "盘背" / ""；
         candidate = 走势已创新低/新高、但本级别没有背驰（小转大的候选，第53课）。
         区间套也用它：把笔的端点当作线段级别当下这一段的终点来检验。
+        第37课：A、B 须是同级别中枢，c 须包含对 B 的第三类买卖点；不满足时不算趋势背驰，
+        按“B 的次级别波动”用盘整背驰判断。
         """
         if not self.zss:
             return "", "", False
@@ -498,13 +612,18 @@ class Level:
             return "", "", False
         if any(s * z[j].p > s * P.p for j in range(cs + 1, m, 2)):
             return "", "", False  # c 段内部已有更极端的点
+        pan_note = ""
         if c.rel == tdir and len(self.zss) >= 2:
+            e = c.zd if buy else c.zg
+            if _lvl(self.zss[-2].cnt) != _lvl(c.cnt):
+                # 第37课：A、B 不是同级别中枢，只能看成较大中枢的震荡，最多是盘整背驰
+                pan_note = "A、B级别不同·按盘整背驰(第37课)"
+            elif self.need3 and not any(s * z[j].p > s * e for j in range(cs, m + 1, 2)):
+                # 第37课：c 至少包含对 B 的一个第三类卖点（c 段内有反抽高点低于 ZD），
+                # 否则就是 B 的小级别波动，用盘整背驰处理（1卖：有回调低点高于 ZG）
+                pan_note = ("c段未含对B的3卖" if buy else "c段未含对B的3买") + "·按盘整背驰(第37课)"
+        if c.rel == tdir and len(self.zss) >= 2 and not pan_note:
             # a+A+b+B+c：比较 c 段与 b 段（第24、37课）
-            if self.need3:
-                e = c.zd if buy else c.zg
-                # 第37课：c 段必须包含对 B 的第三类卖点（向下）/ 第三类买点（向上）
-                if not any(-s * z[j].p > -s * e for j in range(cs + 2, m + 1, 2)):
-                    return "", "", True
             bs, be = self.zss[-2].i1 + 1, c.i0
             # b 段端点对齐：向下的 b 段从顶开始、到底结束；中枢以反向笔开头时，其第一笔并入 b 段
             if z[bs].is_top == P.is_top:
@@ -523,10 +642,11 @@ class Level:
                     return "1", note, False
             return "", "", True
         if self.pan_bei:
+            # 只有一个中枢（或不构成趋势）：离开段与进入段比较（第27课）
             ai = c.i0 - 1
             if ai >= 0 and z[c.i0].is_top == P.is_top and s * P.p > s * z[c.i0].p:
                 if self._diverge(z[cs].b, P.b, z[ai].b, z[c.i0].b, buy):
-                    return "盘背", "", False
+                    return "盘背", pan_note, False
         return "", "", True
 
     def _eval_signals(self, z: Sequence[Pt], m: int) -> None:
@@ -548,8 +668,8 @@ class Level:
             if note1:
                 notes.append(note1)
             if kind == "1":
-                # 第29课：趋势背驰后至少回到最后一个中枢的范围
-                target = c.zd if buy else c.zg
+                # 第29课：背驰后的反弹一定触及最后一个中枢的 DD（1卖后的回落一定触及 GG）
+                target = c.dd if buy else c.gg
             if buy:
                 self.b1, self.b1_lei, self.b0 = m + 1, kind == "盘背", -1
             else:
@@ -560,14 +680,17 @@ class Level:
             else:
                 self.s0 = m + 1
 
-        # 第二类：第一类买卖点后第一次回调不创新低/新高（第17、21课）
+        # 第二类：第一类买卖点后第一次次级别回调“不创新低或盘整背驰”（第17、21、53课）
         prev1 = self.b1 if buy else self.s1
         lei = "类" if (self.b1_lei if buy else self.s1_lei) else ""
-        two = prev1 >= 0 and m + 1 == prev1 + 2 and s * P.p < s * z[prev1].p
+        first_pull = prev1 >= 0 and m + 1 == prev1 + 2
+        two = first_pull and s * P.p < s * z[prev1].p
+        # 回调创了新低，但力度比 1买前的最后一段小（盘整背驰），仍是二类买点；止损移到新低
+        two_pb = first_pull and not two and prev1 >= 1 and self._diverge(z[m].b, P.b, z[prev1 - 1].b, z[prev1].b, buy)
         # 小转大（第53课）：本级别没有第一类买点，次级别转折后本级别第一次回调不创新低，二类买点最佳
         p0 = self.b0 if buy else self.s0
         small2 = (
-            not two
+            not (two or two_pb)
             and p0 >= 1
             and m + 1 == p0 + 2
             and s * P.p < s * z[p0].p
@@ -577,34 +700,64 @@ class Level:
         if small2:
             prev1 = p0
 
-        # 第三类：次级别离开中枢后，次级别回抽不回到 ZG/ZD（第20课）
+        # 第三类：次级别离开中枢后，次级别回抽不回到 ZG/ZD（第20课）。
+        # 延伸到 9 段以上的中枢已升级（第33课），它的三买只按升级中枢3买判断
         three = False
+        q = -s
         if self.has_cur and m >= 1 and c.i1 == m - 1:
             e3 = c.zg if buy else c.zd
-            q = -s
-            three = q * z[m].p > q * e3 and q * z[m - 1].p < q * e3 and q * P.p > q * e3
+            body = c.cnt - 1 if c.cnt > 3 else c.cnt  # 离开段不属于中枢
+            three = _lvl(body) == 0 and q * z[m].p > q * e3 and q * z[m - 1].p < q * e3 and q * P.p > q * e3
             if three:
                 cross = q * z[m - 1].p < q * (c.zd if buy else c.zg)
                 notes.append(f"参考 {c.zd:.2f}–{c.zg:.2f}" + (" 穿越" if cross else ""))
-                # 第44课：一买之后形成的第一个次级别中枢出现三买，是小级别转折引发大级别转折的必要条件
-                p1 = self.b1 if buy else self.s1
-                first_after = len(self.zss) < 2 or self.zss[-2].i0 < p1
-                if p1 >= 0 and c.i0 >= p1 and first_after:
-                    notes.append("大转折条件(第44课)")
 
-        # 理论止损：2买 → 1买（或盘背、小转大低点）极值；3买 → ZG，3卖 → ZD；重合时取更近者
-        if two or small2 or three:
-            s2 = z[prev1].p if (two or small2) else None
-            s3 = (c.zg if buy else c.zd) if three else None
-            cands = [v for v in (s2, s3) if v is not None]
-            stop = max(cands) if buy else min(cands)
-        pre = lei if two else ("小转大" if small2 else "")
-        if (two or small2) and three:
-            txt = pre + "2/3" + side
-        elif two or small2:
-            txt = pre + "2" + side
-        elif three:
-            txt = "3" + side
+        # 第44课：小级别背驰引发大级别转折的必要条件，是背驰前最后一个次级别中枢 c` 出现第三类买点
+        t44 = self.b44 if buy else self.s44
+        three44 = big = False
+        e44 = float("nan")
+        if t44 is not None and m >= 1:
+            i44, zd44, zg44, x44 = t44
+            e44 = zg44 if buy else zd44
+            if q * z[m].p > q * e44 and q * z[m - 1].p < q * e44 and q * P.p > q * e44:
+                big = True
+                if kind or (three and i44 == len(self.zss) - 1):
+                    notes.append("大转折条件(第44课)")  # 上面的 3买 就是 c` 的三买
+                elif three:
+                    notes.append(f"大转折条件(第44课·1{side}前中枢 {zd44:.2f}–{zg44:.2f})")
+                else:
+                    three44 = True
+                    notes.append(f"参考 {zd44:.2f}–{zg44:.2f} 1{side}前中枢 大转折条件(第44课)")
+            if big:
+                t44 = None  # 只标第一次
+            elif s * P.p > s * x44:
+                # 跌破 1买低点：背驰判断失败，不再跟踪；创新低的 2买 则把低点移下去
+                t44 = (i44, zd44, zg44, P.p) if two_pb else None
+        if kind:
+            t44 = (len(self.zss) - 1, c.zd, c.zg, P.p)  # 新的第一类买卖点：跟踪它之前的最后一个中枢
+        if buy:
+            self.b44 = t44
+        else:
+            self.s44 = t44
+
+        if not kind:
+            # 理论止损：2买 → 1买（或盘背、小转大低点）极值；创新低的 2买 → 新低；3买 → ZG，3卖 → ZD；重合时取更近者
+            second = two or two_pb or small2
+            third = three or three44
+            if second or third:
+                s2 = (P.p if two_pb else z[prev1].p) if second else None
+                s3 = ((c.zg if buy else c.zd) if three else e44) if third else None
+                cands = [v for v in (s2, s3) if v is not None]
+                stop = max(cands) if buy else min(cands)
+            pre = lei if (two or two_pb) else ("小转大" if small2 else "")
+            if second and third:
+                txt = pre + "2/3" + side
+            elif second:
+                txt = pre + "2" + side
+            elif third:
+                txt = "3" + side
+            if two_pb:
+                notes.append(("创新低" if buy else "创新高") + "·盘整背驰(第53课)")
         if txt:
             self.signals.append(Signal(txt, self.tag, P.b, P.p, stop, " ".join(notes), target))
 
@@ -798,7 +951,7 @@ def analyze(
     min_gap: int = 4,
     strict: bool = False,
     div_mode: str = "area_or_dif",
-    need3: bool = False,
+    need3: bool = True,
     zero_axis: bool = False,
     small_ratio: float = 0.5,
 ) -> ChanResult:
@@ -807,7 +960,7 @@ def analyze(
     eng = BiEngine(min_gap)
     seg = SegmentBuilder()
     opts = dict(strict=strict, div_mode=div_mode, need3=need3, zero_axis=zero_axis, small_ratio=small_ratio)
-    lb = Level("笔", area, **opts)
+    lb = Level("笔", area, track=True, **opts)
     ls = Level("段", area, **opts)
     lh = Level("高", area, **opts)
     zh: List[Pt] = []  # 线段级别走势类型的端点（由线段级别第一类买卖点、盘整背驰点构成）
@@ -817,6 +970,11 @@ def analyze(
     for i, (h, l) in enumerate(zip(high, low)):
         eng.update(i, h, l)
         ps = len(eng.pts)
+        if eng.rolled:
+            # 第77课回退：被改掉的端点那段走势，在笔层级的处理全部撤回，等新端点确认后重算。
+            # 同一根K线上回退之后可能紧接着成了新的一笔，所以按回退后的端点数比较
+            lb.undo()
+            last_ps -= eng.rolled
         if ps > last_ps:
             last_ps = ps
             last = ps - 2  # 已确认的最后一个笔端点
@@ -825,12 +983,17 @@ def analyze(
                 lb.process(eng.pts, last)
             # 区间套（第27、61课）：笔级别的第一类买卖点，同时也是线段级别当下这一段的背驰点
             if len(lb.signals) > n0 and seg_pts:
-                sg = lb.signals[-1]
-                if sg.kind[:1] == "1" or sg.kind.startswith("盘背"):
-                    P = eng.pts[last]
+                P = eng.pts[last]
+                sg = next((x for x in reversed(lb.signals[n0:]) if x.bar == P.b and (x.kind[:1] == "1" or x.kind.startswith("盘背"))), None)
+                if sg is not None:
                     m = len(seg_pts) - 1 if seg_pts[-1].is_top != P.is_top else len(seg_pts) - 2
                     if m >= ls.next_move and m >= 0 and seg_pts[m].b < P.b:
+                        # 最后一段线段还没锁定、线段层级还没处理它：先试算进去，判断完再撤回
+                        snap = ls.snapshot()
+                        while ls.next_move <= m - 1:
+                            ls.step(seg_pts, ls.next_move)
                         k2, _, _ = ls.first_class(seg_pts, m, P)
+                        ls.undo(snap)
                         if k2:
                             sg.note = (sg.note + " 区间套·段背驰").strip()
             seg.update(eng.pts, last)
@@ -846,6 +1009,8 @@ def analyze(
                         _zigzag_push(zh, Pt(sg.kind.endswith("卖"), sg.price, sg.bar, 0))
                 if len(zh) >= 3:
                     lh.process(zh, len(zh) - 2)
+        # 已交给中枢 / 线段的端点不能再回退；只有笔层级最后处理的那段走势可以撤回
+        eng.lock = max(lb.next_move - (1 if lb.snap is not None else 0), seg.ends[-1] if seg.ends else -1)
     seg_pts = [eng.pts[k] for k in seg.ends]
     sigs = sorted(lb.signals + ls.signals + lh.signals, key=lambda s: s.bar)
     return ChanResult(eng.pts, seg_pts, lb, ls, eng.state(), sigs, lh, zh)
