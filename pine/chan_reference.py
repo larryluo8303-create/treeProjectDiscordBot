@@ -379,11 +379,11 @@ class Level:
         pan_bei: bool = True,
         strict: bool = False,
         div_mode: str = "area_or_dif",
-        need3: bool = True,
+        need3: bool = False,
         zero_axis: bool = False,
         small_ratio: float = 0.5,
         track: bool = False,
-        same_lvl: bool = True,
+        same_lvl: bool = False,
     ):
         # strict=True：前后中枢 [DD,GG] 都不重叠才算趋势（第20课 中枢中心定理二）；
         #       False：[ZD,ZG] 不重叠即可（宽松，常见于缠论软件），此时遇到 [DD,GG] 重叠会在1买上注明
@@ -394,9 +394,9 @@ class Level:
         self.div_mode = div_mode
         self.dif_ext = getattr(area, "dif_ext", None)
         self.dif_at = getattr(area, "dif_at", None)
-        # 第37课：c 段必须包含对 B 中枢的第三类买卖点，否则按 B 的盘整背驰处理
+        # 第37课（可选，默认关闭以多出 1买/2买）：c 段必须包含对 B 中枢的第三类买卖点，否则按 B 的盘整背驰处理
         self.need3 = need3
-        # 第37课：A、B 须是同级别中枢，否则只是较大中枢的震荡，最多是盘整背驰
+        # 第37课（可选，默认关闭）：A、B 须是同级别中枢，否则只是较大中枢的震荡，最多是盘整背驰
         self.same_lvl = same_lvl
         self.zero_axis = zero_axis  # 第15、24课：B 中枢把黄白线拉回 0 轴附近，一买在 0 轴下形成
         self.pan_bei = pan_bei
@@ -963,10 +963,10 @@ def analyze(
     min_gap: int = 4,
     strict: bool = False,
     div_mode: str = "area_or_dif",
-    need3: bool = True,
+    need3: bool = False,
     zero_axis: bool = False,
     small_ratio: float = 0.5,
-    same_lvl: bool = True,
+    same_lvl: bool = False,
     peak_end: bool = False,
 ) -> ChanResult:
     """逐根K线运行，与 Pine 指标的计算顺序一致（不使用未来数据）"""

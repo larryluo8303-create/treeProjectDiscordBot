@@ -172,10 +172,11 @@ def test_trend_centers_start_against_trend_direction():
 def test_optional_filters_only_remove_first_class_points():
     h, l, c = chan.synthetic(6000, seed=2)
     pick = lambda r: {(s.level, s.bar) for s in r.signals if s.kind in ("1买", "1卖")}
-    loose = pick(chan.analyze(h, l, c, need3=False))
-    base = pick(chan.analyze(h, l, c))  # 默认 need3=True
-    assert base and base <= loose
-    assert pick(chan.analyze(h, l, c, zero_axis=True)) <= base
+    loose = pick(chan.analyze(h, l, c))  # 默认：第37课的两项检查都关闭
+    strict = pick(chan.analyze(h, l, c, need3=True, same_lvl=True))
+    assert strict and strict <= pick(chan.analyze(h, l, c, need3=True)) <= loose
+    assert strict <= pick(chan.analyze(h, l, c, same_lvl=True)) <= loose
+    assert pick(chan.analyze(h, l, c, zero_axis=True)) <= loose
 
 
 def test_first_class_target_and_small_to_big_second_class():
@@ -253,7 +254,7 @@ def _run(pts, first_top=True, **kw):
 
 def test_trend_first_buy_needs_third_sell_inside_c():
     # 第37课：c 段含对 B 的第三类卖点才算趋势背驰；1买目标是最后中枢的 DD（第29课）
-    z, lv = _run(_DOWN)
+    z, lv = _run(_DOWN, need3=True)
     one = [s for s in lv.signals if s.kind == "1买"]
     assert [(s.bar, s.target) for s in one] == [(95, 80)]
     # c 段只有离开 B 的那一笔（B 仍在延续，没有 3卖）：按盘整背驰判断
@@ -272,26 +273,26 @@ _NINE = [(100, 0), (90, 10), (95, 12), (91, 14), (94, 16), (91.5, 18), (94.5, 20
 
 def test_centers_of_different_levels_give_consolidation_divergence():
     # 第37课：A 延伸到 9 段（高一级），B 只有 3 段：不是同级别中枢，不算趋势背驰
-    z, lv = _run(_NINE + _DOWN[5:])
+    z, lv = _run(_NINE + _DOWN[5:], need3=True, same_lvl=True)
     assert [c.cnt for c in lv.zss] == [9, 3]
     assert not [s for s in lv.signals if s.kind == "1买"]
     pan = [s for s in lv.signals if s.kind == "盘背买" and s.bar == 95]
     assert pan and "级别不同" in pan[0].note
     # 关掉“A、B 须同级别”：同一处标回 1买
-    z, lv = _run(_NINE + _DOWN[5:], same_lvl=False)
+    z, lv = _run(_NINE + _DOWN[5:], need3=True, same_lvl=False)
     one = [s for s in lv.signals if s.bar == 95]
     assert [s.kind for s in one] == ["1买"] and "级别不同" not in one[0].note
 
 
 def test_both_lesson37_switches_off_restore_first_and_second_buy():
     # A 是 9 段的中枢、c 段只有离开 B 的一笔：两项第37课检查都不满足。
-    # 只关一个开关仍是盘背买、类2买；两个都关，同一处标回 1买，其后的回调标 2买
+    # 只要打开其中一项，就是盘背买、类2买；两项都关（默认），同一处标 1买，其后的回调标 2买
     pts = _NINE + _DOWN[5:9] + [(65, 85), (72, 90), (68, 95)]
     cases = [
-        (dict(), "盘背买", "类2买", "级别不同"),
-        (dict(need3=False), "盘背买", "类2买", "级别不同"),
-        (dict(same_lvl=False), "盘背买", "类2买", "未含对B的3卖"),
-        (dict(need3=False, same_lvl=False), "1买", "2买", ""),
+        (dict(need3=True, same_lvl=True), "盘背买", "类2买", "级别不同"),
+        (dict(same_lvl=True), "盘背买", "类2买", "级别不同"),
+        (dict(need3=True), "盘背买", "类2买", "未含对B的3卖"),
+        (dict(), "1买", "2买", ""),
     ]
     for kw, k1, k2, why in cases:
         z, lv = _run(pts, **kw)
