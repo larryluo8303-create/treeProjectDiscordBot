@@ -8,8 +8,8 @@ Before: 77% of questions forwarded to the owner expired unreviewed and the membe
 
 Now:
 - **Timeout fallback** after `REVIEW_FALLBACK_MINUTES` (default 30):
-  - draft confidence ≥ `REVIEW_FALLBACK_MIN_CONFIDENCE` (default 5), not a signal question, no guardrail hit → the draft is posted with an "AI answer, not yet reviewed" label
-  - otherwise → a short holding reply; the review **stays open**, so a later approval still posts the real answer
+  - draft confidence ≥ `REVIEW_FALLBACK_MIN_CONFIDENCE` (default = `CONFIDENCE_THRESHOLD`, the direct auto-reply bar), not a signal question, no guardrail hit, not a context problem → the draft is posted with an "AI answer, not yet reviewed" label
+  - otherwise (including any draft below the direct auto-reply bar) → a short holding reply; the review **stays open**, so a later approval still posts the real answer
 - **Daily batch digest** at `REVIEW_DIGEST_HOUR_ET` (default 20:00 ET): one DM listing open reviews, each with Approve / Edit / Reject buttons.
 - **Persistent buttons**: review buttons keep working after restarts and after an hour (`bot/review_actions.py`, `ReviewButton`).
 - **No double replies**: Discord DM, the admin app and the fallback all act through the review queue's status check.

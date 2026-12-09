@@ -199,11 +199,17 @@ def fallback_kind(item: ReviewItem, min_confidence: int = REVIEW_FALLBACK_MIN_CO
     The draft is only posted when it is reasonably confident and nothing marks
     it as risky: signal questions, signal-like answers and guardrail hits get a
     holding reply instead, as do items without a recorded routing reason.
+
+    Defense in depth: items forwarded because of a context problem (reason
+    mentions ``context`` or ``distance``, e.g. "no relevant context found")
+    always get a holding reply, whatever the configured fallback threshold.
     """
     reason = (item.reason or "").lower()
     if not reason:
         # Queued before reasons were recorded: we cannot tell why it was
         # forwarded, so never post its draft.
+        return "holding"
+    if "context" in reason or "distance" in reason:
         return "holding"
     if not (item.draft_answer or "").strip():
         return "holding"
