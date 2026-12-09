@@ -40,6 +40,24 @@ def test_strokes_alternate_and_respect_gap(seed, drift):
 
 
 @pytest.mark.parametrize("seed,drift", CASES)
+def test_peak_end_strokes_end_at_their_extreme(seed, drift):
+    # 打开“笔的终点须是这一笔的最高/最低点”：每一笔中间都没有越过终点的合并K线
+    H, L, C = _random_walk(3000, seed, drift)
+    eng = chan.BiEngine(peak_end=True)
+    for i, (h, l) in enumerate(zip(H, L)):
+        eng.update(i, h, l)
+    pts = eng.pts
+    assert len(pts) > 20
+    for a, b in zip(pts, pts[1:]):
+        inner = range(a.k + 1, b.k)
+        assert b.k - a.k >= 4 and a.is_top != b.is_top
+        if b.is_top:
+            assert max(eng.kh[j] for j in inner) <= b.p
+        else:
+            assert min(eng.kl[j] for j in inner) >= b.p
+
+
+@pytest.mark.parametrize("seed,drift", CASES)
 def test_segments_are_odd_strokes_and_alternate(seed, drift):
     H, L, C = _random_walk(3000, seed, drift)
     eng = chan.BiEngine()
@@ -248,14 +266,38 @@ def test_trend_first_buy_needs_third_sell_inside_c():
         assert ("未含对B的3卖" in note) == need3
 
 
+# A 延伸到 9 段（高一级中枢）
+_NINE = [(100, 0), (90, 10), (95, 12), (91, 14), (94, 16), (91.5, 18), (94.5, 20), (91.2, 22), (94.2, 24), (91.1, 26), (94.1, 28)]
+
+
 def test_centers_of_different_levels_give_consolidation_divergence():
     # 第37课：A 延伸到 9 段（高一级），B 只有 3 段：不是同级别中枢，不算趋势背驰
-    nine = [(100, 0), (90, 10), (95, 12), (91, 14), (94, 16), (91.5, 18), (94.5, 20), (91.2, 22), (94.2, 24), (91.1, 26), (94.1, 28)]
-    z, lv = _run(nine + _DOWN[5:])
+    z, lv = _run(_NINE + _DOWN[5:])
     assert [c.cnt for c in lv.zss] == [9, 3]
     assert not [s for s in lv.signals if s.kind == "1买"]
     pan = [s for s in lv.signals if s.kind == "盘背买" and s.bar == 95]
     assert pan and "级别不同" in pan[0].note
+    # 关掉“A、B 须同级别”：同一处标回 1买
+    z, lv = _run(_NINE + _DOWN[5:], same_lvl=False)
+    one = [s for s in lv.signals if s.bar == 95]
+    assert [s.kind for s in one] == ["1买"] and "级别不同" not in one[0].note
+
+
+def test_both_lesson37_switches_off_restore_first_and_second_buy():
+    # A 是 9 段的中枢、c 段只有离开 B 的一笔：两项第37课检查都不满足。
+    # 只关一个开关仍是盘背买、类2买；两个都关，同一处标回 1买，其后的回调标 2买
+    pts = _NINE + _DOWN[5:9] + [(65, 85), (72, 90), (68, 95)]
+    cases = [
+        (dict(), "盘背买", "类2买", "级别不同"),
+        (dict(need3=False), "盘背买", "类2买", "级别不同"),
+        (dict(same_lvl=False), "盘背买", "类2买", "未含对B的3卖"),
+        (dict(need3=False, same_lvl=False), "1买", "2买", ""),
+    ]
+    for kw, k1, k2, why in cases:
+        z, lv = _run(pts, **kw)
+        got = {s.bar: s for s in lv.signals}
+        assert got[85].kind == k1 and got[95].kind == k2, kw
+        assert (why in got[85].note) if why else ("第37课" not in got[85].note), kw
 
 
 def test_second_buy_new_low_with_consolidation_divergence():
@@ -306,6 +348,20 @@ def test_stroke_rolls_back_to_lower_bottom_lesson77():
     assert r.bi_level.next_move == 1  # 撤回 x→pp 后，按 x→8.5 重新处理
 
 
+# 底 8.5 之后两根K线就冲到 13.5（离底太近，不成笔），回落后再涨到 13.0 才够间隔；之后跌到 9.0、再涨到 15.0
+_SPIKE = [12, 13, 14, 13, 12, 11, 10, 9, 10, 13, 11, 10.5, 11, 12, 12.5, 11.5, 11, 10, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 13.5]
+
+
+def test_stroke_end_must_be_extreme_switch():
+    H, L, C = _bars(_SPIKE)
+    # 默认（按原文）：8.5 → 13.0 成笔，尽管笔中间有更高的 13.5
+    off = chan.analyze(H, L, C)
+    assert [(p.b, p.p) for p in off.strokes] == [(2, 14.5), (7, 8.5), (14, 13.0), (18, 9.0), (23, 15.0)]
+    # 打开“笔的终点须是这一笔的最高/最低点”：13.0 不是这一笔的最高点，不成笔，9.0 也就不是端点；到 15.0 才成笔
+    on = chan.analyze(H, L, C, peak_end=True)
+    assert [(p.b, p.p) for p in on.strokes] == [(2, 14.5), (7, 8.5), (23, 15.0)]
+
+
 def test_pen_state_follows_price_beyond_last_point():
     # 第91课：价格已越过最后的顶、新的顶分型还没出现 → 仍是向上笔延伸
     H, L, C = _bars(_ROLL + [17])
@@ -313,11 +369,12 @@ def test_pen_state_follows_price_beyond_last_point():
     assert r.strokes[-1].is_top and r.state == (1, 1)
 
 
+@pytest.mark.parametrize("peak_end", [False, True])
 @pytest.mark.parametrize("seed", [1, 2, 3])
-def test_incremental_levels_match_batch_after_rollbacks(seed):
+def test_incremental_levels_match_batch_after_rollbacks(seed, peak_end):
     # 回退撤回之后，笔层级的中枢与买卖点、线段端点，都应与按最终笔一次性重算的结果完全一致
     h, l, c = chan.synthetic(8000, seed=seed)
-    r = chan.analyze(h, l, c)
+    r = chan.analyze(h, l, c, peak_end=peak_end)
     lv = chan.Level("笔", chan.macd_area_fn(c))
     lv.process(r.strokes, len(r.strokes) - 2)
     strip = lambda n: n.replace(" 区间套·段背驰", "").replace("区间套·段背驰", "")

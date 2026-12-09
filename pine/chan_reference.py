@@ -85,9 +85,11 @@ class Signal:
 class BiEngine:
     """逐根K线更新的笔引擎（第62、65、77课）"""
 
-    def __init__(self, min_gap: int = 4):
+    def __init__(self, min_gap: int = 4, peak_end: bool = False):
         # min_gap=4：顶底分型之间至少 1 根独立K线（严格笔）；3：新笔
         self.min_gap = min_gap
+        # 可选（默认关闭，书里没有这一条）：笔的终点须是这一笔的最高 / 最低点
+        self.peak_end = peak_end
         self.ks: List[KBar] = []  # 只保留最近 3 根合并K线
         self.k_count = 0
         self.pts: List[Pt] = []  # 笔端点；最后一个可能继续延伸
@@ -109,13 +111,20 @@ class BiEngine:
                 best, bv = j, v
         return best, bv
 
+    def _end_ok(self, k0: int, k1: int, top: bool, p: float) -> bool:
+        """peak_end 打开时：合并K线 k0、k1 之间没有越过终点 p 的K线（向上笔的终点是最高点，向下笔是最低点）"""
+        if not self.peak_end:
+            return True
+        j, v = self._ext(k0, k1, top)
+        return j < 0 or (v <= p if top else v >= p)
+
     def _try_push(self, f: Pt) -> None:
         """f 与最后一个端点异类：能成笔就作为新端点"""
         lp = self.pts[-1]
         # 间隔足够；顶分型最高K线的区间要有一部分高于底分型最低K线的区间（第77课）
         far_enough = f.k - lp.k >= self.min_gap
         price_ok = f.p > lp.o if f.is_top else f.p < lp.o
-        if far_enough and price_ok:
+        if far_enough and price_ok and self._end_ok(lp.k, f.k, f.is_top, f.p):
             self.pts.append(f)
 
     def _add_fx(self, f: Pt) -> None:
@@ -144,7 +153,7 @@ class BiEngine:
                 j2, v2 = self._ext(x.k, j, f.is_top)
                 x_ok = j2 < 0 or (v2 <= x.p if f.is_top else v2 >= x.p)
                 top, bot = (x, nb) if f.is_top else (nb, x)
-                if x_ok and top.p > bot.o and bot.p < top.o:
+                if x_ok and top.p > bot.o and bot.p < top.o and self._end_ok(x.k, j, not f.is_top, v):
                     self.pts.pop()
                     self.pts[-1] = nb
                     self.rolled += 1
@@ -374,6 +383,7 @@ class Level:
         zero_axis: bool = False,
         small_ratio: float = 0.5,
         track: bool = False,
+        same_lvl: bool = True,
     ):
         # strict=True：前后中枢 [DD,GG] 都不重叠才算趋势（第20课 中枢中心定理二）；
         #       False：[ZD,ZG] 不重叠即可（宽松，常见于缠论软件），此时遇到 [DD,GG] 重叠会在1买上注明
@@ -386,6 +396,8 @@ class Level:
         self.dif_at = getattr(area, "dif_at", None)
         # 第37课：c 段必须包含对 B 中枢的第三类买卖点，否则按 B 的盘整背驰处理
         self.need3 = need3
+        # 第37课：A、B 须是同级别中枢，否则只是较大中枢的震荡，最多是盘整背驰
+        self.same_lvl = same_lvl
         self.zero_axis = zero_axis  # 第15、24课：B 中枢把黄白线拉回 0 轴附近，一买在 0 轴下形成
         self.pan_bei = pan_bei
         # 小转大：创新低后的第一笔反弹至少收回最后一段下跌的比例才算次级别已转折；1.0 = 必须越过那一段的起点
@@ -615,7 +627,7 @@ class Level:
         pan_note = ""
         if c.rel == tdir and len(self.zss) >= 2:
             e = c.zd if buy else c.zg
-            if _lvl(self.zss[-2].cnt) != _lvl(c.cnt):
+            if self.same_lvl and _lvl(self.zss[-2].cnt) != _lvl(c.cnt):
                 # 第37课：A、B 不是同级别中枢，只能看成较大中枢的震荡，最多是盘整背驰
                 pan_note = "A、B级别不同·按盘整背驰(第37课)"
             elif self.need3 and not any(s * z[j].p > s * e for j in range(cs, m + 1, 2)):
@@ -954,12 +966,14 @@ def analyze(
     need3: bool = True,
     zero_axis: bool = False,
     small_ratio: float = 0.5,
+    same_lvl: bool = True,
+    peak_end: bool = False,
 ) -> ChanResult:
     """逐根K线运行，与 Pine 指标的计算顺序一致（不使用未来数据）"""
     area = macd_area_fn(close)
-    eng = BiEngine(min_gap)
+    eng = BiEngine(min_gap, peak_end)
     seg = SegmentBuilder()
-    opts = dict(strict=strict, div_mode=div_mode, need3=need3, zero_axis=zero_axis, small_ratio=small_ratio)
+    opts = dict(strict=strict, div_mode=div_mode, need3=need3, zero_axis=zero_axis, small_ratio=small_ratio, same_lvl=same_lvl)
     lb = Level("笔", area, track=True, **opts)
     ls = Level("段", area, **opts)
     lh = Level("高", area, **opts)

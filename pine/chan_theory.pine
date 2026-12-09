@@ -31,6 +31,7 @@ indicator("缠论·递归结构 Chan Theory", shorttitle = "缠论", overlay = t
 // ─────────────────────────────── 输入 ───────────────────────────────
 grpBi   = "笔 / 线段"
 minGap  = input.int(4, "成笔最少间隔（合并后K线序号差）", minval = 3, maxval = 10, group = grpBi, tooltip = "4 = 严格笔：顶、底分型之间至少有 1 根独立K线（第62、77课）；3 = 宽松的“新笔”")
+biPeak  = input.bool(false, "笔的终点须是这一笔的最高/最低点", group = grpBi, tooltip = "关闭（默认，按原文）：成笔只看第77课的条件（分型间隔、顶底区间），笔中间可能有比终点更高（更低）的K线。书里没有这一条，第70课还说过“没有人规定分段的结束位置一定是最高、最低的”（说的是线段）。\n打开：向上笔的终点必须是这一笔的最高点，向下笔的终点必须是最低点；中间出现过更高（更低）的K线就先不成笔。不少缠论软件这样画，笔会少约四分之一。")
 showFx  = input.bool(false, "显示分型", group = grpBi)
 showBi  = input.bool(true, "显示笔", group = grpBi, inline = "bi")
 biCol   = input.color(color.new(color.gray, 0), "", group = grpBi, inline = "bi")
@@ -50,7 +51,8 @@ sigLevel   = input.string("笔", "买卖点级别", options = ["笔", "线段", 
 showPanBei = input.bool(true, "显示盘整背驰（及其后的类2买/类2卖）", group = grpSig)
 strictTrend = input.bool(false, "趋势判定用严格标准 GG/DD（第20课）", group = grpSig, tooltip = "关闭（默认，宽松）：前后中枢区间 [ZD,ZG] 不重叠即算趋势，常见于缠论软件。\n打开（严格）：前后中枢的整个波动区间 [DD,GG] 都不重叠才算趋势，否则视为中枢扩展；笔级别很少满足，1买/1卖会很少。")
 divMode    = input.string("面积或DIF（黄白线）", "背驰判定", options = ["MACD面积", "面积或DIF（黄白线）"], group = grpSig, tooltip = "MACD面积：c 段的 MACD 柱面积小于参照段才算背驰（第24课）。\n面积或DIF：面积缩小，或者 DIF（黄白线）不创新低/新高，二者满足其一即算背驰（第25课），1买/1卖会更多。")
-need3      = input.bool(true, "1买须c段含对B中枢的3卖（第37课）", group = grpSig, tooltip = "打开（默认，按原文）：c 段内要有一次反抽高点低于 B 的 ZD（对 B 的第三类卖点）才算趋势背驰；没有时只能看成 B 的次级别波动，改按盘整背驰判断，符合的标“盘背买”。1卖反之。\n关闭：不检查这一条，1买会更多。")
+need3      = input.bool(true, "1买须c段含对B中枢的3卖（第37课）", group = grpSig, tooltip = "打开（默认，按原文）：c 段内要有一次反抽高点低于 B 的 ZD（对 B 的第三类卖点）才算趋势背驰；没有时只能看成 B 的次级别波动，改按盘整背驰判断，符合的标“盘背买”。1卖反之。\n关闭：不检查这一条，1买会更多。\n两条都关掉：不按第37课筛选，c 段创新低、力度比 b 段小就标“1买”，其后的二类买点标“2买”（不再改标盘背买 / 类2买）。")
+sameLvl    = input.bool(true, "1买须A、B中枢同级别（第37课）", group = grpSig, tooltip = "打开（默认，按原文）：A、B 两个中枢同级别才算趋势背驰。级别按中枢段数分：延伸到 9 段升一级，到 27 段再升一级（第33课）。级别不同只能看成较大中枢的震荡，改按盘整背驰判断，符合的标“盘背买”。1卖同理。\n关闭：不检查这一条，1买会更多。\n两条都关掉：不按第37课筛选，c 段创新低、力度比 b 段小就标“1买”，其后的二类买点标“2买”（不再改标盘背买 / 类2买）。")
 zeroAxis   = input.bool(false, "MACD 0轴条件（第15、24课）", group = grpSig, tooltip = "打开后，1买要求 B 中枢期间黄白线回拉到 0 轴附近（收回 b 段极值的 75% 以上），且1买在 0 轴下形成；1卖反之。")
 smallRatio = input.float(0.5, "小转大：反弹至少收回最后一段下跌的比例", minval = 0.1, maxval = 1.0, step = 0.1, group = grpSig, tooltip = "本级别创新低但没有背驰（没有1买）时，第一笔反弹收回最后一段下跌的这个比例，才算次级别已经转折；之后第一次回调不创新低即为“小转大2买”（第53课）。\n0.5 = 收回一半（默认）；1.0 = 必须越过最后一段下跌的起点（最严格）。比例越低信号越多，也越容易失败。")
 fastLen    = input.int(12, "MACD 快线", group = grpSig, inline = "m")
@@ -290,12 +292,20 @@ f_kExt(BiEngine e, int k0, int k1, bool top) =>
                 bv := v
     [best, bv]
 
+// 可选（默认关闭，书里没有这一条）：笔的终点须是这一笔的最高 / 最低点——合并K线 k0、k1 之间没有越过终点 p 的K线
+f_endOk(BiEngine e, int k0, int k1, bool top, float p) =>
+    bool ok = true
+    if biPeak
+        [j, v] = f_kExt(e, k0, k1, top)
+        ok := j < 0 or (top ? v <= p : v >= p)
+    ok
+
 // f 与最后一个端点异类：间隔足够，且顶分型最高K线的区间要有一部分高于底分型最低K线的区间（第77课）→ 成笔
 method tryPush(BiEngine e, Pt f, int gap) =>
     Pt lp = e.pts.get(e.pts.size() - 1)
     bool farEnough = f.k - lp.k >= gap
     bool priceOk = f.isTop ? f.p > lp.o : f.p < lp.o
-    if farEnough and priceOk
+    if farEnough and priceOk and f_endOk(e, lp.k, f.k, f.isTop, f.p)
         e.pts.push(f)
     e
 
@@ -328,7 +338,7 @@ method addFx(BiEngine e, Pt f, int gap) =>
                     Pt nb = Pt.new(not f.isTop, v, f.isTop ? e.klb.get(j) : e.khb.get(j), j, f.isTop ? e.kh.get(j) : e.kl.get(j))
                     Pt tp = f.isTop ? x : nb
                     Pt bt = f.isTop ? nb : x
-                    if xOk and tp.p > bt.o and bt.p < tp.o
+                    if xOk and tp.p > bt.o and bt.p < tp.o and f_endOk(e, x.k, j, not f.isTop, v)
                         e.pts.pop()
                         e.pts.set(m - 2, nb)
                         e.rolled += 1
@@ -812,7 +822,7 @@ method firstClass(Level L, array<Pt> z, int m, Pt P) =>
                     bool trend = c.rel == tdir and n >= 2
                     string panNote = ""
                     if trend
-                        if f_lvl(L.zss.get(n - 2).cnt) != f_lvl(c.cnt)
+                        if sameLvl and f_lvl(L.zss.get(n - 2).cnt) != f_lvl(c.cnt)
                             // A、B 不是同级别中枢：只能看成较大中枢的震荡，最多是盘整背驰
                             panNote := "A、B级别不同·按盘整背驰(第37课)"
                         else if need3
