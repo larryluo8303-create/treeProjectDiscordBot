@@ -44,7 +44,9 @@ def _add(q, *, question="大盘怎么看?", draft="偏强震荡", confidence=6,
 
 class TestFallbackKind:
     def test_confident_plain_answer_is_posted(self, queue):
-        assert ra.fallback_kind(_add(queue, confidence=6), min_confidence=5) == "auto_posted"
+        # at the direct-reply bar (CONFIDENCE_THRESHOLD=7) a plain answer is posted
+        item = _add(queue, confidence=7, reason="confidence 7 < threshold 8")
+        assert ra.fallback_kind(item, min_confidence=5) == "auto_posted"
 
     def test_low_confidence_gets_holding(self, queue):
         assert ra.fallback_kind(_add(queue, confidence=3), min_confidence=5) == "holding"
@@ -61,6 +63,12 @@ class TestFallbackKind:
         # forwarded for "confidence 7 < threshold 8": must never be auto-posted
         item = _add(queue, confidence=7, reason="confidence 7 < threshold 8")
         assert ra.fallback_kind(item, min_confidence=8) == "holding"
+
+    def test_low_min_confidence_override_cannot_bypass_threshold(self, queue, monkeypatch):
+        # review-flagged bypass: caller passes a floor below CONFIDENCE_THRESHOLD
+        monkeypatch.setattr(ra, "CONFIDENCE_THRESHOLD", 8)
+        item = _add(queue, confidence=7, reason="confidence 7 < threshold 8")
+        assert ra.fallback_kind(item, min_confidence=5) == "holding"
 
     def test_default_min_confidence_follows_direct_reply_threshold(self):
         from bot.config import CONFIDENCE_THRESHOLD, REVIEW_FALLBACK_MIN_CONFIDENCE
