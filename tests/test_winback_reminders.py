@@ -37,11 +37,16 @@ def test_not_expired_or_renewed_not_due():
 
 
 @pytest.mark.parametrize("days,stage", [(3, 3), (13, 3), (14, 14), (29, 14),
-                                        (30, 30), (400, 30)])
+                                        (30, 30), (37, 30)])
 def test_stage_by_days(days, stage):
     out = due_winbacks([_sub(days)], {}, TODAY)
     assert len(out) == 1
     assert out[0]["stage"] == stage and out[0]["days_expired"] == days
+
+
+@pytest.mark.parametrize("days", [2, 38, 60, 200, 400])
+def test_outside_windows_not_due(days):
+    assert due_winbacks([_sub(days)], {}, TODAY) == []
 
 
 def test_already_sent_stage_not_repeated():
@@ -62,10 +67,16 @@ def test_next_stage_after_earlier_sent():
     assert due_winbacks([sub], state, TODAY)[0]["stage"] == 30
 
 
-def test_one_item_per_member_largest_unsent_stage():
-    # 漏跑：第 40 天才第一次跑，只发 30，不补 3/14
-    out = due_winbacks([_sub(40)], {}, TODAY)
+def test_one_item_per_member_in_window_only():
+    # 漏跑：第 35 天才第一次跑，只发 30，不补 3/14
+    out = due_winbacks([_sub(35)], {}, TODAY)
     assert [i["stage"] for i in out] == [30]
+
+
+def test_sent_in_window_not_repeated_at_window_edges():
+    for days, stage in [(3, 3), (13, 3), (14, 14), (29, 14), (30, 30), (37, 30)]:
+        sub = _sub(days)
+        assert due_winbacks([sub], {sent_key(sub, -stage): {"status": "sent"}}, TODAY) == []
 
 
 def test_positive_threshold_ledger_does_not_block():

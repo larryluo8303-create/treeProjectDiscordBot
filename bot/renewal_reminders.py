@@ -176,9 +176,16 @@ def build_message(
 
 # ── 过期召回（winback） ───────────────────────────────────────────────────
 
-# (过期天数门槛, 中文标签)，从小到大。台账里用负数 threshold 记
-# （sent_key(sub, -stage)），与到期前提醒的正数门槛互不冲突。
-WINBACK_STAGES: list[tuple[int, str]] = [(3, "刚过期"), (14, "两周"), (30, "最后提醒")]
+# (stage 起点天数, 窗口上界天数, 中文标签)，窗口含首尾、互不重叠。
+# 台账里用负数 threshold 记（sent_key(sub, -stage)），与到期前提醒的正数门槛互不冲突。
+# 为什么有上界：功能首次上线时名单里有大量早已过期很久的会员（60/200/400 天），
+# 若 stage 30 无上界，他们会在首轮全部收到「最后一次提醒」，等于一次性群发骚扰。
+# 超过窗口上界的会员直接跳过，不再召回。
+WINBACK_STAGES: list[tuple[int, int, str]] = [
+    (3, 13, "刚过期"),
+    (14, 29, "两周"),
+    (30, 37, "最后提醒"),
+]
 
 OPTOUT_FILE = data_path(os.getenv("RENEWAL_OPTOUT_FILE", "data/renewal_optout.json"))
 OPTOUT_LINE = "如不想再收到会员提醒，回复 STOP 或「退订」即可，之后不会再发。"
@@ -194,8 +201,9 @@ def due_winbacks(
 ) -> list[dict]:
     """算出本次应发的过期召回：[{sub, stage, days_expired}]。
 
-    - 未过期或过期不满 3 天跳过；
-    - 每位会员每轮最多一条：已达到且未发过的最大 stage（不补发轰炸）；
+    - 只在 stage 窗口内发：过期天数落入某 stage 的 [起点, 上界]（含首尾）才出一条；
+      不满 3 天或超过 37 天（不在任何窗口）跳过，防上线首日对存量久过期会员群发；
+    - 每位会员每轮最多一条；该 stage 已在台账（sent/failed 都算）则跳过，不回头补小 stage；
     - 无 discord_id / 在退订名单 / end_date 无法解析的跳过。
     """
     opted_out = opted_out or set()
@@ -209,11 +217,12 @@ def due_winbacks(
         except ValueError:
             continue
         days_expired = (today - end).days
-        if days_expired < WINBACK_STAGES[0][0]:
+        stage = next(
+            (s for s, end_day, _label in WINBACK_STAGES if s <= days_expired <= end_day),
+            None,
+        )
+        if stage is None:
             continue
-        # 只看已达到的最大 stage：它发过（无论成败）就不再发，更小的 stage
-        # 也不会事后补发（否则 14 发完第二天会回头补 3）。
-        stage = max(s for s, _label in WINBACK_STAGES if s <= days_expired)
         if sent_key(sub, -stage) not in sent_state:
             due.append({"sub": sub, "stage": stage, "days_expired": days_expired})
     return due
@@ -307,7 +316,7 @@ def _read_ids(path: str, key: str) -> set[str]:
     except (FileNotFoundError, OSError):
         return set()
     except Exception as exc:
-        logger.warning("renewal: optout source %s unreadable: %s", path, exc)
+        logger.error("renewal: optout source %s unreadable: %s", path, exc)
         return set()
     ids = data.get(key) if isinstance(data, dict) else None
     if not isinstance(ids, list):
