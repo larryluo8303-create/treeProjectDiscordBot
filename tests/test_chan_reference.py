@@ -317,12 +317,17 @@ def test_lesson44_third_buy_of_center_before_first_buy():
     assert "第44课" in s[0].note and "81.00–84.00" in s[0].note
 
 
-def test_no_regular_third_buy_on_upgraded_center():
-    # 第33课：延伸到 9 段的中枢已升级，单笔离开、单笔回抽不算它的 3买
+def test_regular_third_buy_on_upgraded_center_is_a_switch():
+    # 第33课：延伸到 9 段的中枢已升级。默认仍按笔级别标单笔离开、单笔回抽的 3买，小字注明“≥9段”；
+    # 关掉 plain3 则只按升级中枢3买判断，这里不标
     up9 = [(90, 10), (95, 12), (91, 14), (94, 16), (91.5, 18), (94.5, 20), (91.2, 22), (94.2, 24), (91.1, 26), (94.1, 28), (91.3, 30), (99, 40), (96, 45)]
-    z, lv = _run(up9, first_top=False)
+    z, lv = _run(up9, first_top=False, plain3=False)
     assert lv.zss[0].cnt >= 9
     assert not [s for s in lv.signals if s.kind == "3买"]
+    z, lv = _run(up9, first_top=False)
+    three = [s for s in lv.signals if s.kind == "3买"]
+    assert [s.bar for s in three] == [45]
+    assert "≥9段" in three[0].note and three[0].stop == lv.zss[0].zg
 
 
 def test_leaving_move_removed_recomputes_expansion_and_trend():

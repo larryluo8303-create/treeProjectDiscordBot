@@ -14,12 +14,15 @@
 //    中枢延伸达到 9 段 → 升级（第33课）。
 //
 //  买卖点：1买（趋势背驰）、盘背买、2买 / 类2买 / 小转大2买（第53课）、3买、2/3买；
-//    1买要求 A、B 是同级别中枢且 c 段含对 B 的第三类卖点，否则按盘整背驰判断（第37课）；
+//    第37课的两个条件（A、B 是同级别中枢；c 段含对 B 的第三类卖点）做成开关，默认关闭；
+//    打开后，不满足的按盘整背驰判断，标“盘背买”；
 //    2买 = 1买后第一次回调不创新低，或创新低但盘整背驰（第53课）；
 //    小字注明参考中枢、穿越、中枢扩张、大转折条件（第44课）、区间套（第27、61课）；
 //    每个买卖点画理论止损线，1买/1卖另画最后中枢 DD / GG 目标线（第29课）；
-//    延伸 ≥9 段的升级中枢，只按线段大小的离开段 + 回调段判断“升级中枢3买/3卖”（第20、33课）。
-//  辅助：笔状态表（第91课）、均线吻（第11–15课）、缺口三分类（第77课）。
+//    延伸 ≥9 段的升级中枢，另按线段大小的离开段 + 回调段判断“升级中枢3买/3卖”（第20、33课）；
+//    单笔离开、单笔回抽的普通 3买 默认照样标出，小字注明“≥9段”（可关闭）。
+//  辅助：笔状态表（第91课）、均线吻（第11–15课）、缺口三分类（第77课）、
+//        调试开关（在笔级别每段走势的终点旁写出判断过程）。
 //
 //  说明：笔、线段的最后一段尚未完成，会随走势延伸（缠论的“当下性”）；
 //        买卖点在对应端点被确认后才出现，标记画在端点所在的 K 线上；
@@ -86,30 +89,68 @@ showTable = input.bool(true, "显示状态表", group = grpTb)
 tfLow     = input.timeframe("15", "次级别周期", group = grpTb)
 tfHigh    = input.timeframe("D", "高级别周期", group = grpTb)
 
+// 新增的选项放在最后：已加到图上的指标更新脚本后，前面各项的设置不会错位
+grpMore   = "补充 / 调试"
+plain3    = input.bool(true, "中枢≥9段时仍标笔级别3买/3卖", group = grpMore, tooltip = "打开（默认）：中枢延伸到 9 段以上，一笔离开、一笔回抽不回中枢，仍标“3买/3卖”，小字注明“≥9段”。\n关闭（按第33课）：9 段以上的中枢已升级为高一级中枢，它的三买要用线段大小的离开段和回调段判断，只标“升级中枢3买”，单笔的离开、回抽不再标 3买。")
+dbgOn     = input.bool(false, "调试：写出笔级别每段走势的判断过程", group = grpMore, tooltip = "排查漏标用，平时请关闭。\n打开后，最近若干根K线内，笔级别每段走势的终点旁会出现灰色小字（和买卖点标记分在两侧）：判断时的中枢、c 段、b 段或进入段、两段的 MACD 面积和 DIF、结论，以及前一个 1买和 3买的检查。\n同样的内容也写进 Pine 日志（Pine 编辑器下方的 Pine Logs），第77课回退撤回了哪些标记也会记在那里。")
+dbgBars   = input.int(150, "调试：只看最近多少根K线", minval = 20, maxval = 3000, group = grpMore, display = display.none)
+
 // ─────────────────────────────── MACD（背驰力度）───────────────────────────────
 [dif, dea, hist] = ta.macd(close, fastLen, slowLen, sigLen)
-float cumUp = ta.cum(math.max(nz(hist), 0.0))    // 红柱累计面积
-float cumDn = ta.cum(math.max(-nz(hist), 0.0))   // 绿柱累计面积
+// 每根K线记下红 / 绿柱累计面积、DIF 和时间，按 bar_index 取值：不依赖历史缓冲区，走势段再长也能比较
+var array<float> aUp  = array.new<float>()
+var array<float> aDn  = array.new<float>()
+var array<float> aDif = array.new<float>()
+var array<int>   aTm  = array.new<int>()
+var int   aBase = 0       // 数组第 0 个元素对应的 bar_index
+var float cumUp = 0.0     // 红柱累计面积
+var float cumDn = 0.0     // 绿柱累计面积
+cumUp += math.max(nz(hist), 0.0)
+cumDn += math.max(-nz(hist), 0.0)
+aUp.push(cumUp)
+aDn.push(cumDn)
+aDif.push(dif)
+aTm.push(time)
+if aUp.size() > 90000     // 数组最多 10 万个元素：只保留最近 9 万根
+    aUp.shift()
+    aDn.shift()
+    aDif.shift()
+    aTm.shift()
+    aBase += 1
 
 // 区间 (b1, b2] 内的 MACD 柱面积；up=true 取红柱，否则取绿柱（第24课）
 f_area(int b1, int b2, bool up) =>
-    int o1 = bar_index - b1
-    int o2 = bar_index - b2
-    bool inRange = o1 >= 0 and o2 >= 0 and o1 <= 4900
-    int c1 = math.min(math.max(o1, 0), 4900)
-    int c2 = math.min(math.max(o2, 0), 4900)
-    float v = up ? cumUp[c2] - cumUp[c1] : cumDn[c2] - cumDn[c1]
-    inRange ? v : na
+    int i1 = b1 - aBase
+    int i2 = b2 - aBase
+    float v = na
+    if i1 >= 0 and i1 <= i2 and i2 < aUp.size()
+        v := up ? aUp.get(i2) - aUp.get(i1) : aDn.get(i2) - aDn.get(i1)
+    v
 
 // 区间 (b1, b2] 内 DIF 的最低值(low=true)或最高值
 f_difExt(int b1, int b2, bool low) =>
-    int o1 = bar_index - b1 - 1
-    int o2 = bar_index - b2
+    int i1 = b1 + 1 - aBase
+    int i2 = b2 - aBase
     float v = na
-    if o2 >= 0 and o1 >= o2 and o1 <= 4900
-        for k = o2 to o1
-            float d = dif[k]
+    if i1 >= 0 and i1 <= i2 and i2 < aDif.size()
+        for k = i1 to i2
+            float d = aDif.get(k)
             v := na(v) ? d : low ? math.min(v, d) : math.max(v, d)
+    v
+
+// 某根K线的 DIF、时间
+f_difAt(int b) =>
+    int i = b - aBase
+    float v = na
+    if i >= 0 and i < aDif.size()
+        v := aDif.get(i)
+    v
+
+f_tm(int b) =>
+    int i = b - aBase
+    int v = na
+    if i >= 0 and i < aTm.size()
+        v := aTm.get(i)
     v
 
 // c 段 (c0, c1] 相对参照段 (r0, r1] 是否背驰：面积缩小，或（可选）黄白线不创新低/新高
@@ -271,6 +312,7 @@ type Level
     label     fcLb               // 最近一次第一类买卖点（含盘背）的标记：区间套在上面加注
     bool      track = false      // 笔层级：处理每段走势之前记下状态，第77课回退时撤回
     bool      dry = false        // 试算（区间套）：只算不画、不发警报，算完撤回
+    string    dbg = ""           // 调试：最近一次第一类判断的过程
     Snap      snap
     int       stopSeq = 0
     array<Stop>  jNew            // 撤回用：最后处理的那段走势上新画的止损 / 目标线
@@ -772,9 +814,8 @@ f_sig(Level L, Pt P, string txt, bool buy, color col, string note = "", float st
 // 第15、24课：B 中枢把黄白线拉回 0 轴附近；一买在 0 轴下（一卖在 0 轴上）形成
 f_zeroOk(array<Pt> z, ZS c, int bs, int be, Pt P, bool buy) =>
     bool ok = false
-    int o = bar_index - P.b
-    if o >= 0 and o <= 4900
-        float d = dif[o]
+    float d = f_difAt(P.b)
+    if not na(d)
         if buy ? d < 0 : d > 0
             float extB = f_difExt(z.get(bs).b, z.get(be).b, buy)
             float back = f_difExt(z.get(c.i0).b, z.get(c.i1 + 1).b, not buy)
@@ -792,6 +833,23 @@ f_lvl(int cnt) =>
         lv += 1
     lv
 
+// 调试用：价格；端点（日期 价格）；两段走势的 MACD 面积与 DIF 极值（c 段 vs 参照段）
+f_px(float v) =>
+    str.tostring(v, format.mintick)
+
+f_dt(int b) =>
+    int t = f_tm(b)
+    na(t) ? "#" + str.tostring(b) : str.format_time(t, timeframe.isintraday ? "yy-MM-dd HH:mm" : "yy-MM-dd", syminfo.timezone)
+
+f_dpt(Pt p) =>
+    f_dt(p.b) + " " + f_px(p.p)
+
+f_dbgCmp(int c0, int c1, int r0, int r1, bool buy) =>
+    string t = "面积 " + str.tostring(f_area(c0, c1, not buy), "#.##") + " vs " + str.tostring(f_area(r0, r1, not buy), "#.##")
+    if divMode != "MACD面积"
+        t += "  DIF " + str.tostring(f_difExt(c0, c1, buy), "#.##") + " vs " + str.tostring(f_difExt(r0, r1, buy), "#.##")
+    t
+
 // 以 z[m] → P 作为最后一段走势判断第一类买卖点（不改变状态）
 // 返回 [kind, note, cand]：kind 1=趋势背驰 2=盘整背驰 0=无；cand=已创新低/新高但本级别没有背驰（第53课小转大候选）
 // 区间套也用它：把笔端点当作线段级别当下这一段的终点来检验
@@ -800,12 +858,16 @@ method firstClass(Level L, array<Pt> z, int m, Pt P) =>
     int kind = 0
     string note = ""
     bool cand = false
+    bool dbgX = dbgOn and L.track and not L.dry
+    string d = ""
     int n = L.zss.size()
     if n > 0
         ZS c = L.zss.get(n - 1)
         bool buy = not P.isTop
         float s = buy ? -1.0 : 1.0
         int tdir = buy ? -1 : 1
+        if dbgX
+            d := "中枢 " + f_px(c.zd) + "–" + f_px(c.zg) + " DD/GG " + f_px(c.dd) + "/" + f_px(c.gg) + " " + str.tostring(c.cnt) + "段 " + (L.hasCur ? "进行中" : "已结束") + " 与前中枢关系 " + str.tostring(c.rel) + " 共" + str.tostring(n) + "个中枢"
         if s * P.p > s * (buy ? c.dd : c.gg)
             int cs = L.hasCur ? m : c.i1 + 1           // c 段起点
             if cs < m and z.get(cs).isTop == P.isTop
@@ -817,6 +879,8 @@ method firstClass(Level L, array<Pt> z, int m, Pt P) =>
                     if s * z.get(j).p > s * P.p
                         newExt := false
                     j += 2
+                if dbgX
+                    d += "\nc段 " + f_dpt(z.get(cs)) + " → " + f_dpt(P) + (newExt ? "" : "（段内有更极端的点）")
                 if newExt
                     cand := true
                     bool trend = c.rel == tdir and n >= 2
@@ -848,8 +912,12 @@ method firstClass(Level L, array<Pt> z, int m, Pt P) =>
                         if be <= bs and be >= 1
                             // 两个中枢首尾相接、中间没有单独的连接段：取进入 B 的那一段（B 起点之前的同向一笔）作 b 段
                             bs := be - 1
+                        if dbgX
+                            d += "\n趋势：b段 " + (bs >= 0 and bs < z.size() ? f_dpt(z.get(bs)) : "?") + " → " + (be >= 0 and be < z.size() ? f_dpt(z.get(be)) : "?")
                         if be > bs and z.get(bs).isTop != P.isTop and z.get(be).isTop == P.isTop
                             bool ok = f_diverge(z.get(cs).b, P.b, z.get(bs).b, z.get(be).b, buy)
+                            if dbgX
+                                d += "\n" + f_dbgCmp(z.get(cs).b, P.b, z.get(bs).b, z.get(be).b, buy) + (zeroAxis ? "  0轴" + (f_zeroOk(z, c, bs, be, P, buy) ? "✓" : "✗") : "")
                             if ok and zeroAxis
                                 ok := f_zeroOk(z, c, bs, be, P, buy)
                             if ok
@@ -860,11 +928,23 @@ method firstClass(Level L, array<Pt> z, int m, Pt P) =>
                     else if showPanBei
                         // 只有一个中枢，或 A、B 不构成第37课的趋势：离开段与进入段比较（第27课）
                         int ai = c.i0 - 1
+                        if dbgX
+                            d += "\n" + (trend ? panNote : "不是趋势（只有一个中枢或方向不同）") + "\n盘背：进入段 " + (ai >= 0 ? f_dpt(z.get(ai)) + " → " + f_dpt(z.get(c.i0)) : "无")
                         if ai >= 0 and z.get(c.i0).isTop == P.isTop and s * P.p > s * z.get(c.i0).p
+                            if dbgX
+                                d += "\n" + f_dbgCmp(z.get(cs).b, P.b, z.get(ai).b, z.get(c.i0).b, buy)
                             if f_diverge(z.get(cs).b, P.b, z.get(ai).b, z.get(c.i0).b, buy)
                                 kind := 2
                                 cand := false
                                 note := panNote
+                        else if dbgX
+                            d += "（中枢从另一侧进入，或没越过进入段终点：不比较）"
+            else if dbgX
+                d += "\nc段起点不对"
+        else if dbgX
+            d += "\n没有" + (buy ? "跌破中枢 DD" : "升破中枢 GG") + "，不看第一类"
+    if dbgX
+        L.dbg := d
     [kind, note, cand]
 
 // 走势 m（z[m] → z[m+1]）完成时，用处理它之前的中枢状态判断买卖点
@@ -931,16 +1011,17 @@ method evalSignals(Level L, array<Pt> z, int m) =>
             prev1 := p0
 
         // ── 第三类：次级别离开中枢后，次级别回抽不回到 ZG/ZD（第20课）──
-        // 延伸到 9 段以上的中枢已升级（第33课），它的三买只按“升级中枢3买”判断
+        // 延伸到 9 段以上的中枢已升级（第33课）：plain3 关闭时，它的三买只按“升级中枢3买”判断
         bool three = false
         if L.hasCur and m >= 1 and c.i1 == m - 1
             float e3 = buy ? c.zg : c.zd
             int body = c.cnt > 3 ? c.cnt - 1 : c.cnt     // 离开段不属于中枢
-            if f_lvl(body) == 0 and q * z.get(m).p > q * e3 and q * z.get(m - 1).p < q * e3 and q * P.p > q * e3
+            bool upg = f_lvl(body) > 0
+            if (plain3 or not upg) and q * z.get(m).p > q * e3 and q * z.get(m - 1).p < q * e3 and q * P.p > q * e3
                 three := true
-                // 小字：参考中枢区间；离开段起点在中枢另一侧之外 → 穿越（急拉/急跌穿过整个中枢）
+                // 小字：参考中枢区间；离开段起点在中枢另一侧之外 → 穿越（急拉/急跌穿过整个中枢）；中枢已 ≥9 段则注明
                 bool cross = q * z.get(m - 1).p < q * (buy ? c.zd : c.zg)
-                notes += "\n参考 " + str.tostring(c.zd, format.mintick) + "–" + str.tostring(c.zg, format.mintick) + (cross ? " 穿越" : "")
+                notes += "\n参考 " + str.tostring(c.zd, format.mintick) + "–" + str.tostring(c.zg, format.mintick) + (cross ? " 穿越" : "") + (upg ? " ≥9段" : "")
 
         // ── 第44课：小级别背驰引发大级别转折的必要条件，是背驰前最后一个次级别中枢 c` 出现第三类买点 ──
         T44 t44 = buy ? L.b44 : L.s44
@@ -998,6 +1079,17 @@ method evalSignals(Level L, array<Pt> z, int m) =>
             f_sig(L, P, txt, buy, col, notes, stop, target)
             if kind > 0
                 L.fcLb := L.showSig and not L.dry ? L.lastLb : na
+
+        // 调试：在走势终点旁写出判断过程（灰色小字，和买卖点标记分在两侧），同样的内容写进 Pine 日志
+        if dbgOn and L.track and not L.dry and P.b >= last_bar_index - dbgBars
+            string dt = "调试 #" + str.tostring(m + 1) + " " + (txt == "" ? "无信号" : txt) + "（" + f_dt(bar_index) + " 判断）\n" + L.dbg
+            if prev1 >= 0 and prev1 < m + 1
+                dt += "\n前一" + (small2 ? "小转大" : (buy ? L.b1Lei : L.s1Lei) ? "盘背" : "1") + side + " " + f_dpt(z.get(prev1)) + (firstPull or small2 ? "，本段是它之后第一次回调" : "")
+            if L.hasCur and m >= 1 and c.i1 == m - 1
+                dt += "\n3" + side + "：离开到 " + f_dpt(z.get(m)) + "，回抽到 " + f_px(P.p) + "，对 " + (buy ? "ZG " : "ZD ") + f_px(buy ? c.zg : c.zd)
+            label dl = label.new(P.b, P.p, dt, style = buy ? label.style_label_down : label.style_label_up, color = color.new(color.gray, 80), textcolor = color.new(color.gray, 0), size = size.tiny, textalign = text.align_left)
+            L.jLabels.push(dl)
+            log.info(dt)
     L
 
 // 升级中枢的第三类买卖点（第20、33课）：中枢延伸到 9 段即升级为高一级中枢，
@@ -1111,6 +1203,8 @@ method undo(Level L, array<Pt> z) =>
                     o.lb.set_color(o.tgt ? color.new(o.buy ? #2e7d32 : #ad1457, 0) : color.new(o.buy ? color.red : color.green, 0))
                     L.stops.push(o)
             for lb in L.jLabels
+                if dbgOn and bar_index >= last_bar_index - dbgBars and not str.startswith(lb.get_text(), "调试")
+                    log.info("第77课回退，撤回标记：" + lb.get_text())
                 lb.delete()
             for b in L.jBoxes
                 b.delete()
@@ -1250,6 +1344,8 @@ int ps = eng.pts.size()
 // 第77课回退：被改掉的端点那段走势，在笔层级的处理全部撤回（删掉其上的买卖点、止损线等），等新端点确认后重算。
 // 同一根K线上回退之后可能紧接着成了新的一笔，所以按回退后的端点数比较
 if eng.rolled > 0
+    if dbgOn and bar_index >= last_bar_index - dbgBars
+        log.info("第77课回退：删掉 " + str.tostring(eng.rolled) + " 个笔端点，撤回笔层级最后处理的那段走势")
     LB.undo(eng.pts)
     lastPs -= eng.rolled
     if showBi and biCount > 0

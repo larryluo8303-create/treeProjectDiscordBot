@@ -384,6 +384,7 @@ class Level:
         small_ratio: float = 0.5,
         track: bool = False,
         same_lvl: bool = False,
+        plain3: bool = True,
     ):
         # strict=True：前后中枢 [DD,GG] 都不重叠才算趋势（第20课 中枢中心定理二）；
         #       False：[ZD,ZG] 不重叠即可（宽松，常见于缠论软件），此时遇到 [DD,GG] 重叠会在1买上注明
@@ -398,6 +399,9 @@ class Level:
         self.need3 = need3
         # 第37课（可选，默认关闭）：A、B 须是同级别中枢，否则只是较大中枢的震荡，最多是盘整背驰
         self.same_lvl = same_lvl
+        # 延伸 ≥9 段的中枢（第33课已升级）：True（默认）仍按笔级别标单笔离开、单笔回抽的 3买，小字注明“≥9段”；
+        # False 只按升级中枢3买（线段大小的离开段、回调段）判断
+        self.plain3 = plain3
         self.zero_axis = zero_axis  # 第15、24课：B 中枢把黄白线拉回 0 轴附近，一买在 0 轴下形成
         self.pan_bei = pan_bei
         # 小转大：创新低后的第一笔反弹至少收回最后一段下跌的比例才算次级别已转折；1.0 = 必须越过那一段的起点
@@ -713,16 +717,17 @@ class Level:
             prev1 = p0
 
         # 第三类：次级别离开中枢后，次级别回抽不回到 ZG/ZD（第20课）。
-        # 延伸到 9 段以上的中枢已升级（第33课），它的三买只按升级中枢3买判断
+        # 延伸到 9 段以上的中枢已升级（第33课）：plain3 关闭时它的三买只按升级中枢3买判断
         three = False
         q = -s
         if self.has_cur and m >= 1 and c.i1 == m - 1:
             e3 = c.zg if buy else c.zd
             body = c.cnt - 1 if c.cnt > 3 else c.cnt  # 离开段不属于中枢
-            three = _lvl(body) == 0 and q * z[m].p > q * e3 and q * z[m - 1].p < q * e3 and q * P.p > q * e3
+            upg = _lvl(body) > 0
+            three = (self.plain3 or not upg) and q * z[m].p > q * e3 and q * z[m - 1].p < q * e3 and q * P.p > q * e3
             if three:
                 cross = q * z[m - 1].p < q * (c.zd if buy else c.zg)
-                notes.append(f"参考 {c.zd:.2f}–{c.zg:.2f}" + (" 穿越" if cross else ""))
+                notes.append(f"参考 {c.zd:.2f}–{c.zg:.2f}" + (" 穿越" if cross else "") + (" ≥9段" if upg else ""))
 
         # 第44课：小级别背驰引发大级别转折的必要条件，是背驰前最后一个次级别中枢 c` 出现第三类买点
         t44 = self.b44 if buy else self.s44
@@ -968,12 +973,13 @@ def analyze(
     small_ratio: float = 0.5,
     same_lvl: bool = False,
     peak_end: bool = False,
+    plain3: bool = True,
 ) -> ChanResult:
     """逐根K线运行，与 Pine 指标的计算顺序一致（不使用未来数据）"""
     area = macd_area_fn(close)
     eng = BiEngine(min_gap, peak_end)
     seg = SegmentBuilder()
-    opts = dict(strict=strict, div_mode=div_mode, need3=need3, zero_axis=zero_axis, small_ratio=small_ratio, same_lvl=same_lvl)
+    opts = dict(strict=strict, div_mode=div_mode, need3=need3, zero_axis=zero_axis, small_ratio=small_ratio, same_lvl=same_lvl, plain3=plain3)
     lb = Level("笔", area, track=True, **opts)
     ls = Level("段", area, **opts)
     lh = Level("高", area, **opts)
