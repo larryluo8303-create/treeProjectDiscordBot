@@ -303,10 +303,50 @@ def test_both_lesson37_switches_off_restore_first_and_second_buy():
 
 def test_second_buy_new_low_with_consolidation_divergence():
     # 第53课：1买后第一次回调创了新低，但力度比 1买前最后一段小（盘整背驰），仍是 2买，止损放在新低
-    z, lv = _run(_DOWN + [(72, 100), (63, 110)])
-    two = [s for s in lv.signals if s.bar == 110]
-    assert [(s.kind, s.stop) for s in two] == [("2买", 63)]
-    assert "创新低·盘整背驰" in two[0].note
+    # 补查盘整背驰打开时也一样：末笔背驰比较的正是这两段，但这里按第53课是 2买，补查让位
+    for extra in (False, True):
+        z, lv = _run(_DOWN + [(72, 100), (63, 110)], extra_div=extra)
+        two = [s for s in lv.signals if s.bar == 110]
+        assert [(s.kind, s.stop) for s in two] == [("2买", 63)], extra
+        assert "创新低·盘整背驰" in two[0].note
+
+
+# 中枢 [56,59] 从下方进入；向下离开 58→45，回抽 52 不回中枢（3卖），再一笔跌到 40（第47课的“第二波”）
+_BREAK = [(50, 0), (60, 10), (55, 20), (59, 30), (56, 40), (58, 45), (45, 75), (52, 80), (40, 90), (50, 100), (44, 110)]
+
+
+def test_last_stroke_divergence_after_breaking_center_lesson47():
+    # 中枢是从下方进入的，向下离开时没有同向的进入段可比，原来只是小转大候选；
+    # 末笔 52→40（10 根）比前一向下笔 58→45（30 根）力度小：盘背买，目标是最后反弹处 52，其后回调标类2买
+    z = _zz(False, _BREAK)
+    on = chan.Level("t", _bars_area, extra_div=True)
+    on.process(z, len(z) - 1)
+    got = {s.bar: s for s in on.signals}
+    assert got[90].kind == "盘背买" and "第47课" in got[90].note
+    assert (got[90].stop, got[90].target) == (40, 52)
+    assert got[110].kind == "类2买"
+    # 关掉补查：只剩小转大
+    off = chan.Level("t", _bars_area)
+    off.process(z, len(z) - 1)
+    got = {s.bar: s for s in off.signals}
+    assert 90 not in got and got[110].kind == "小转大2买"
+
+
+# 中枢 [62,68] 从下方进入，一直延伸；从 72（线段起点）向下：进入笔 72→61（30 根），
+# 段内中枢 [63,65]，离开笔 65→50（20 根）跌破中枢 DD
+_INNER = [(50, 0), (70, 10), (60, 20), (68, 30), (62, 40), (72, 50), (61, 80), (66, 85), (63, 90), (65, 95), (50, 115)]
+
+
+def test_divergence_around_center_inside_current_segment_lesson61():
+    z = _zz(False, _INNER)
+    lv = chan.Level("t", _bars_area, extra_div=True)
+    lv.seg_start = 5
+    lv.process(z, len(z) - 2)
+    k, note, cand = lv.first_class(z, len(z) - 2, z[-1])
+    assert (k, cand) == ("盘背", False) and "段内中枢" in note
+    # 不知道线段起点时只看末笔：65→50 比 66→63 力度大，没有背驰
+    lv.seg_start = -1
+    assert lv.first_class(z, len(z) - 2, z[-1]) == ("", "", True)
 
 
 def test_lesson44_third_buy_of_center_before_first_buy():
@@ -377,15 +417,29 @@ def test_pen_state_follows_price_beyond_last_point():
 
 @pytest.mark.parametrize("peak_end", [False, True])
 @pytest.mark.parametrize("seed", [1, 2, 3])
-def test_incremental_levels_match_batch_after_rollbacks(seed, peak_end):
+def test_incremental_levels_match_batch_after_rollbacks(seed, peak_end, monkeypatch):
     # 回退撤回之后，笔层级的中枢与买卖点、线段端点，都应与按最终笔一次性重算的结果完全一致
     h, l, c = chan.synthetic(8000, seed=seed)
+    # “当前线段起点”是笔层级的外部输入（段内中枢补查用）：回退重算时，线段可能已被更晚的笔确认，
+    # 所以记下主流程里每段走势最后一次判断时用的值，一次性重算时原样给出
+    used = {}
+    step = chan.Level.step
+
+    def rec(self, z, m):
+        if self.track:
+            used[m] = self.seg_start
+        return step(self, z, m)
+
+    monkeypatch.setattr(chan.Level, "step", rec)
     r = chan.analyze(h, l, c, peak_end=peak_end)
-    lv = chan.Level("笔", chan.macd_area_fn(c))
-    lv.process(r.strokes, len(r.strokes) - 2)
+    lv = chan.Level("笔", chan.macd_area_fn(c), extra_div=True)
+    for m in range(len(r.strokes) - 2):
+        lv.seg_start = used[m]
+        lv.process(r.strokes, m + 1)
     strip = lambda n: n.replace(" 区间套·段背驰", "").replace("区间套·段背驰", "")
-    key = lambda s: (s.kind, s.bar, s.price, s.stop, strip(s.note))
+    key = lambda s: (s.kind, s.bar, s.price, s.stop, strip(s.note), s.target if s.target == s.target else None)
     assert [key(s) for s in r.bi_level.signals] == [key(s) for s in lv.signals]
+    assert any("第47课" in s.note for s in lv.signals) and any("第61课" in s.note for s in lv.signals)
     zkey = lambda z: (z.i0, z.i1, z.cnt, z.rel, z.ex, z.done)
     assert [zkey(z) for z in r.bi_level.zss] == [zkey(z) for z in lv.zss]
     seg = chan.SegmentBuilder()

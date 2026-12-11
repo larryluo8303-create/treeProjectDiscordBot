@@ -369,6 +369,29 @@ def _lvl(cnt: int) -> int:
     return lv
 
 
+def _inner_center(z: Sequence[Pt], st: int, j: int) -> Optional[Tuple[int, int, float, float]]:
+    """线段 z[st] → z[j]（j 为当下终点）内部的最后一个笔中枢，返回 (i, e, ZD, ZG)：笔 i..e（笔 k 指 z[k]→z[k+1]）。
+
+    第一笔是进入段，中枢从第二笔开始（与线段反向）；三笔重叠成中枢，之后有重叠就延伸；
+    中枢必须在最后一笔之前结束（最后一笔是离开段）。离开后从回抽那笔起找下一个。没有则返回 None。
+    """
+    best = None
+    i = st + 1
+    while i + 2 <= j - 2:
+        hi = [max(z[k].p, z[k + 1].p) for k in (i, i + 1, i + 2)]
+        lo = [min(z[k].p, z[k + 1].p) for k in (i, i + 1, i + 2)]
+        zg, zd = min(hi), max(lo)
+        if zg > zd:
+            e = i + 2
+            while e + 1 <= j - 2 and max(z[e + 1].p, z[e + 2].p) > zd and min(z[e + 1].p, z[e + 2].p) < zg:
+                e += 1
+            best = (i, e, zd, zg)
+            i = e + 2
+        else:
+            i += 2
+    return best
+
+
 class Level:
     """一个递归层级：对一条“次级别走势”折线计算中枢、走势类型与买卖点"""
 
@@ -385,6 +408,7 @@ class Level:
         track: bool = False,
         same_lvl: bool = False,
         plain3: bool = True,
+        extra_div: bool = False,
     ):
         # strict=True：前后中枢 [DD,GG] 都不重叠才算趋势（第20课 中枢中心定理二）；
         #       False：[ZD,ZG] 不重叠即可（宽松，常见于缠论软件），此时遇到 [DD,GG] 重叠会在1买上注明
@@ -402,6 +426,11 @@ class Level:
         # 延伸 ≥9 段的中枢（第33课已升级）：True（默认）仍按笔级别标单笔离开、单笔回抽的 3买，小字注明“≥9段”；
         # False 只按升级中枢3买（线段大小的离开段、回调段）判断
         self.plain3 = plain3
+        # 补查盘整背驰（笔层级默认打开）：已跌破最后中枢、创新低，却没有 1买/盘背买 时，
+        # 再看当前线段内部的中枢（第61课）和末笔背驰（第47课）。seg_start = 当前线段起点（笔端点序号）
+        self.extra_div = extra_div
+        self.seg_start = -1
+        self.x_target = float("nan")  # 末笔背驰的目标：下跌最后一个反弹处（第47课）
         self.zero_axis = zero_axis  # 第15、24课：B 中枢把黄白线拉回 0 轴附近，一买在 0 轴下形成
         self.pan_bei = pan_bei
         # 小转大：创新低后的第一笔反弹至少收回最后一段下跌的比例才算次级别已转折；1.0 = 必须越过那一段的起点
@@ -605,6 +634,57 @@ class Level:
         return back >= 0.25 * ext_b if buy else back <= 0.25 * ext_b
 
     def first_class(self, z: Sequence[Pt], m: int, P: Pt) -> Tuple[str, str, bool]:
+        """第一类买卖点（见 _first_class_base）；extra_div 打开时，小转大候选点再补查两种盘整背驰"""
+        kind, note, cand = self._first_class_base(z, m, P)
+        self.x_target = float("nan")
+        if kind or not cand or not self.extra_div or self._new_low_second(z, m, P):
+            return kind, note, cand
+        k2, n2 = self._extra_divergence(z, m, P)
+        if k2:
+            return k2, n2, False
+        return kind, note, cand
+
+    def _new_low_second(self, z: Sequence[Pt], m: int, P: Pt) -> bool:
+        """1买（或盘背买）后第一次回调创新低，但力度比 1买前的最后一段小：第53课“不创新低或盘整背驰”，
+        这是二类买点（与 _eval_signals 的 two_pb 相同），补查的盘整背驰让位"""
+        buy = not P.is_top
+        s = -1.0 if buy else 1.0
+        pv = self.b1 if buy else self.s1
+        return pv >= 1 and m + 1 == pv + 2 and s * P.p >= s * z[pv].p and self._diverge(z[m].b, P.b, z[pv - 1].b, z[pv].b, buy)
+
+    def _extra_divergence(self, z: Sequence[Pt], m: int, P: Pt) -> Tuple[str, str]:
+        """已跌破最后一个中枢、创出新低，却没有 1买/盘背买（中枢是从下方进入的，或者不构成背驰）时：
+
+        (a) 当前向下线段内部的最后一个笔中枢：离开它的那段与进入它的那一笔比较。
+            第61课：“只要是围绕一中枢的两段走势都可以比较力度。”
+        (b) 末笔背驰：最后一笔向下与前一笔向下比较（前一笔反弹没有越过上一个顶）。
+            第47课：“在大幅度下跌后，一个分笔的背驰就足以引发盘中大幅回拉”，
+            “反抽的最低位置……就是这下跌最后一个反弹处”——目标即最后一笔的起点。
+        两者都是盘整背驰，标“盘背买”（类第一类买点），其后的二类买点标“类2买”。卖点反之。
+        """
+        buy = not P.is_top
+        s = -1.0 if buy else 1.0
+        st = self.seg_start
+        if 0 <= st < m and z[st].is_top != P.is_top:
+            c = _inner_center(z, st, m + 1)
+            if c is not None:
+                i, e, zd, zg = c
+                cs = e + 1 if z[e + 1].is_top != P.is_top else e + 2  # 离开段从反向端点起步
+                if (
+                    cs <= m
+                    and s * P.p > s * z[i].p  # 低于进入笔的终点（创新低）
+                    and s * P.p > s * (zd if buy else zg)  # 离开了段内中枢
+                    and not any(s * z[k].p > s * P.p for k in range(cs + 1, m, 2))  # P 是离开段的最低点
+                    and self._diverge(z[cs].b, P.b, z[i - 1].b, z[i].b, buy)
+                ):
+                    return "盘背", "段内中枢·盘整背驰(第61课)"
+        if m >= 2 and s * P.p > s * z[m - 1].p and s * z[m].p > s * z[m - 2].p:
+            if self._diverge(z[m].b, P.b, z[m - 2].b, z[m - 1].b, buy):
+                self.x_target = z[m].p
+                return "盘背", "末笔背驰(第47课)"
+        return "", ""
+
+    def _first_class_base(self, z: Sequence[Pt], m: int, P: Pt) -> Tuple[str, str, bool]:
         """以 z[m] → P 作为最后一段走势判断第一类买卖点，不改变状态。
 
         返回 (kind, note, candidate)：kind 为 "1" / "盘背" / ""；
@@ -686,6 +766,8 @@ class Level:
             if kind == "1":
                 # 第29课：背驰后的反弹一定触及最后一个中枢的 DD（1卖后的回落一定触及 GG）
                 target = c.dd if buy else c.gg
+            elif self.x_target == self.x_target:
+                target = self.x_target  # 第47课：末笔背驰后至少回抽到下跌最后一个反弹处
             if buy:
                 self.b1, self.b1_lei, self.b0 = m + 1, kind == "盘背", -1
             else:
@@ -974,13 +1056,14 @@ def analyze(
     same_lvl: bool = False,
     peak_end: bool = False,
     plain3: bool = True,
+    extra_div: bool = True,
 ) -> ChanResult:
     """逐根K线运行，与 Pine 指标的计算顺序一致（不使用未来数据）"""
     area = macd_area_fn(close)
     eng = BiEngine(min_gap, peak_end)
     seg = SegmentBuilder()
     opts = dict(strict=strict, div_mode=div_mode, need3=need3, zero_axis=zero_axis, small_ratio=small_ratio, same_lvl=same_lvl, plain3=plain3)
-    lb = Level("笔", area, track=True, **opts)
+    lb = Level("笔", area, track=True, extra_div=extra_div, **opts)
     ls = Level("段", area, **opts)
     lh = Level("高", area, **opts)
     zh: List[Pt] = []  # 线段级别走势类型的端点（由线段级别第一类买卖点、盘整背驰点构成）
@@ -999,6 +1082,7 @@ def analyze(
             last_ps = ps
             last = ps - 2  # 已确认的最后一个笔端点
             n0 = len(lb.signals)
+            lb.seg_start = seg.ends[-1] if seg.ends else -1  # 当前线段的起点（段内中枢补查用）
             if last >= 1:
                 lb.process(eng.pts, last)
             # 区间套（第27、61课）：笔级别的第一类买卖点，同时也是线段级别当下这一段的背驰点
