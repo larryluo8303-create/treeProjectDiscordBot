@@ -416,12 +416,14 @@ def test_pen_state_follows_price_beyond_last_point():
 
 
 @pytest.mark.parametrize("peak_end", [False, True])
-@pytest.mark.parametrize("seed", [1, 2, 3])
+@pytest.mark.parametrize("seed", [1, 2, 3, 13, 25])
 def test_incremental_levels_match_batch_after_rollbacks(seed, peak_end, monkeypatch):
-    # 回退撤回之后，笔层级的中枢与买卖点、线段端点，都应与按最终笔一次性重算的结果完全一致
+    # 回退撤回之后，笔层级的中枢与买卖点、线段端点、线段层级的中枢与买卖点，
+    # 都应与按最终笔一次性重算的结果完全一致（种子 13：回退改掉了线段划分看过的笔端点；
+    # 种子 25：线段被延续撤销后，已交给线段层级的那段又成了最后一段）
     h, l, c = chan.synthetic(8000, seed=seed)
-    # “当前线段起点”是笔层级的外部输入（段内中枢补查用）：回退重算时，线段可能已被更晚的笔确认，
-    # 所以记下主流程里每段走势最后一次判断时用的值，一次性重算时原样给出
+    # “当前线段起点”是笔层级的外部输入（段内中枢补查用）：记下主流程里每段走势最后一次判断时用的值。
+    # 回退时线段划分也撤回了最近一次更新，所以它等于把最终的笔逐个交给线段划分、到这段走势起点时的线段起点
     used = {}
     step = chan.Level.step
 
@@ -432,9 +434,16 @@ def test_incremental_levels_match_batch_after_rollbacks(seed, peak_end, monkeypa
 
     monkeypatch.setattr(chan.Level, "step", rec)
     r = chan.analyze(h, l, c, peak_end=peak_end)
+    seg = chan.SegmentBuilder()
+    start = {}
+    for last in range(len(r.strokes) - 1):
+        seg.update(r.strokes, last)
+        start[last] = seg.ends[-1]
+    assert [r.strokes[k].b for k in seg.ends] == [p.b for p in r.segments]
     lv = chan.Level("笔", chan.macd_area_fn(c), extra_div=True)
     for m in range(len(r.strokes) - 2):
-        lv.seg_start = used[m]
+        assert used[m] == start[m]
+        lv.seg_start = start[m]
         lv.process(r.strokes, m + 1)
     strip = lambda n: n.replace(" 区间套·段背驰", "").replace("区间套·段背驰", "")
     key = lambda s: (s.kind, s.bar, s.price, s.stop, strip(s.note), s.target if s.target == s.target else None)
@@ -442,11 +451,30 @@ def test_incremental_levels_match_batch_after_rollbacks(seed, peak_end, monkeypa
     assert any("第47课" in s.note for s in lv.signals) and any("第61课" in s.note for s in lv.signals)
     zkey = lambda z: (z.i0, z.i1, z.cnt, z.rel, z.ex, z.done)
     assert [zkey(z) for z in r.bi_level.zss] == [zkey(z) for z in lv.zss]
-    seg = chan.SegmentBuilder()
-    for last in range(len(r.strokes) - 1):
-        seg.update(r.strokes, last)
-    assert [r.strokes[k].b for k in seg.ends] == [p.b for p in r.segments]
-    # 区间套的试算不改变线段层级的状态
+    # 线段层级只处理不会再被撤销的线段（SegmentBuilder.locked）；区间套的试算不改变它的状态
     ls = chan.Level("段", chan.macd_area_fn(c))
-    ls.process(r.segments, len(r.segments) - 2)
+    ls.process(r.segments, seg.locked())
     assert [key(s) for s in r.seg_level.signals] == [key(s) for s in ls.signals]
+    assert [zkey(z) for z in r.seg_level.zss] == [zkey(z) for z in ls.zss]
+
+
+def test_segment_builder_undo_and_locked_ends():
+    # undo 撤回最近一次 update；locked() 只增不减，它之前（含）的线段端点不再变化：
+    # 交给线段层级的线段不会因延续（第78课）而被撤销
+    h, l, c = chan.synthetic(8000, seed=13)
+    pts = chan.analyze(h, l, c).strokes
+    seg = chan.SegmentBuilder()
+    k0, pops = -1, 0
+    for last in range(len(pts) - 1):
+        before = (list(seg.ends), seg.min_h)
+        seg.update(pts, last)
+        after = (list(seg.ends), seg.min_h)
+        seg.undo()
+        assert (seg.ends, seg.min_h) == before
+        seg.update(pts, last)
+        assert (seg.ends, seg.min_h) == after
+        pops += len(seg.ends) < len(before[0])
+        k = seg.locked()
+        assert k >= k0 and seg.ends[: k0 + 1] == before[0][: k0 + 1]
+        k0 = k
+    assert pops  # 确实出现过线段被延续撤销

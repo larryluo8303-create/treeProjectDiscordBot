@@ -30,7 +30,8 @@
 //  说明：笔、线段的最后一段尚未完成，会随走势延伸（缠论的“当下性”）；
 //        买卖点在对应端点被确认后才出现，标记画在端点所在的 K 线上；
 //        出现比上一笔起点更低的底（更高的顶）时，上一笔按第77课改划，
-//        那段走势上已画的笔级别买卖点会被撤回重算（已发出的警报无法撤回）。
+//        那段走势上已画的笔级别买卖点会被撤回重算；线段划分据改掉的端点刚确认的线段，
+//        以及线段级别、更高一级随之画出的标记，也一并撤回重算（已发出的警报无法撤回）。
 // ═══════════════════════════════════════════════════════════════════════════
 indicator("缠论·递归结构 Chan Theory", shorttitle = "缠论", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500, max_bars_back = 5000)
 
@@ -316,6 +317,7 @@ type Level
     T44       s44
     label     fcLb               // 最近一次第一类买卖点（含盘背）的标记：区间套在上面加注
     bool      track = false      // 笔层级：处理每段走势之前记下状态，第77课回退时撤回
+    bool      jrnl = false       // 记下新画的标记、线、黄框，撤回时删掉（笔层级；线段层级、更高一级随线段划分一起撤回）
     bool      dry = false        // 试算（区间套）：只算不画、不发警报，算完撤回
     string    dbg = ""           // 调试：最近一次第一类判断的过程
     int       segStart = -1      // 当前线段的起点（笔端点序号）：补查段内中枢用（只用于笔层级）
@@ -626,7 +628,7 @@ method hiZS(Level L, array<Pt> z, int idx) =>
                 L.hb.set_right(rb)
             else
                 L.hb := box.new(z.get(a.i0).b, top, rb, bot, border_color = color.new(L.col, 0), border_width = 1, border_style = line.style_dashed, bgcolor = color.new(color.yellow, 92), text_size = size.tiny, text_color = color.new(#8a6d00, 0), text_halign = text.align_left, text_valign = text.align_top)
-                if L.track
+                if L.jrnl
                     L.jBoxes.push(L.hb)
         // 小字标注：高级别中枢及其区间
         if showZSText
@@ -634,7 +636,7 @@ method hiZS(Level L, array<Pt> z, int idx) =>
         L.hbLast := idx
     L
 
-// 黄框显示 / 隐藏：笔层级隐藏而不删除，第77课撤回时还能恢复
+// 黄框显示 / 隐藏：记录撤回的层级（jrnl）隐藏而不删除，第77课撤回时还能恢复
 f_hbShow(Level L, box b, bool show) =>
     b.set_bgcolor(color.new(color.yellow, show ? 92 : 100))
     b.set_border_color(color.new(L.col, show ? 0 : 100))
@@ -646,7 +648,7 @@ method hiDrop(Level L, ZS c, int idx) =>
     if L.hbLast == idx and not L.dry
         if c.hbMade
             if not na(L.hb)
-                if L.track
+                if L.jrnl
                     f_hbShow(L, L.hb, false)
                     L.jHidden.push(L.hb)
                 else
@@ -771,7 +773,7 @@ method updateZS(Level L, array<Pt> z, int m) =>
 f_sig(Level L, Pt P, string txt, bool buy, color col, string note = "", float stop = na, float target = na, string tgtNm = "") =>
     if L.showSig and not L.dry
         L.lastLb := label.new(P.b, P.p, L.tag + txt + note, style = buy ? label.style_label_up : label.style_label_down, color = col, textcolor = color.white, size = size.small)
-        if L.track
+        if L.jrnl
             L.jLabels.push(L.lastLb)
         if showStop or showTgt
             if na(L.stops)
@@ -786,7 +788,7 @@ f_sig(Level L, Pt P, string txt, bool buy, color col, string note = "", float st
                         o.lb.set_color(color.new(color.gray, 30))
                         o.lb.set_textcolor(color.white)
                         L.stops.remove(i)
-                        if L.track
+                        if L.jrnl
                             L.jEnded.push(o)
             if showStop and not na(stop)
                 color sc = buy ? color.new(color.red, 15) : color.new(color.green, 15)
@@ -795,7 +797,7 @@ f_sig(Level L, Pt P, string txt, bool buy, color col, string note = "", float st
                 L.stopSeq += 1
                 Stop so = Stop.new(ln, lb, stop, buy, L.tag + txt, false, L.stopSeq)
                 L.stops.push(so)
-                if L.track
+                if L.jrnl
                     L.jNew.push(so)
             if showTgt and not na(target)
                 // 第29课：背驰后的反弹一定触及最后一个中枢的 DD（1卖后的回落一定触及 GG）；第47课：末笔背驰后回抽到最后一个反弹处
@@ -806,13 +808,13 @@ f_sig(Level L, Pt P, string txt, bool buy, color col, string note = "", float st
                 Stop tg = Stop.new(ln2, lb2, target, buy, L.tag + txt, true, L.stopSeq)
                 tg.nm := tgtNm
                 L.stops.push(tg)
-                if L.track
+                if L.jrnl
                     L.jNew.push(tg)
             // 同时生效的线过多时，最早的一条结束，避免画面杂乱
             if L.stops.size() > 16
                 Stop o = L.stops.shift()
                 o.ln.set_color(color.new(color.gray, 40))
-                if L.track
+                if L.jrnl
                     L.jEnded.push(o)
         L.sigBar := bar_index
         L.sigBuy := buy
@@ -1250,10 +1252,10 @@ method step(Level L, array<Pt> z, int m) =>
     L.nextMove += 1
     L
 
-// 记下处理下一段走势之前的状态，供 undo 撤回
+// 记下处理下一段（或下几段）走势之前的状态，供 undo 撤回；区间套试算（dry）不动撤回记录
 method snapshot(Level L) =>
-    if L.track
-        // 上一段走势已不能再撤回：它隐藏的黄框可以删掉了
+    if L.jrnl and not L.dry
+        // 之前的走势已不能再撤回：它隐藏的黄框可以删掉了
         for b in L.jHidden
             b.delete()
         L.jHidden.clear()
@@ -1273,7 +1275,7 @@ method snapshot(Level L) =>
 method undo(Level L, array<Pt> z) =>
     Snap sn = L.snap
     if not na(sn)
-        if L.track
+        if L.jrnl and not L.dry
             for o in L.jNew
                 o.ln.delete()
                 o.lb.delete()
@@ -1403,10 +1405,11 @@ var BiEngine eng = BiEngine.new(array.new<KBar>(), array.new<Pt>(), kh = array.n
 eng.update(high, low, minGap)
 
 // 笔层级记下每段走势之前的状态：第77课回退笔端点时撤回
-var Level LB = Level.new(array.new<ZS>(), "笔", biZSCol, showBiZS, sigLevel != "线段", track = true, jNew = array.new<Stop>(), jEnded = array.new<Stop>(), jLabels = array.new<label>(), jBoxes = array.new<box>(), jHidden = array.new<box>())
-var Level LS = Level.new(array.new<ZS>(), "段", segZSCol, showSegZS, sigLevel != "笔")
+var Level LB = Level.new(array.new<ZS>(), "笔", biZSCol, showBiZS, sigLevel != "线段", track = true, jrnl = true, jNew = array.new<Stop>(), jEnded = array.new<Stop>(), jLabels = array.new<label>(), jBoxes = array.new<box>(), jHidden = array.new<box>())
+// 线段层级、更高一级也记下新画的东西：第77课回退撤回线段划分最近一次的更新时，一起撤回它们随后处理的线段
+var Level LS = Level.new(array.new<ZS>(), "段", segZSCol, showSegZS, sigLevel != "笔", jrnl = true, jNew = array.new<Stop>(), jEnded = array.new<Stop>(), jLabels = array.new<label>(), jBoxes = array.new<box>(), jHidden = array.new<box>())
 // 再递归一层（第35、84课 f2）：线段级别走势类型在第一类买卖点（含盘整背驰点）处完成，以它们为次级别走势
-var Level LH = Level.new(array.new<ZS>(), "高", hiCol, showHiLv, showHiLv)
+var Level LH = Level.new(array.new<ZS>(), "高", hiCol, showHiLv, showHiLv, jrnl = true, jNew = array.new<Stop>(), jEnded = array.new<Stop>(), jLabels = array.new<label>(), jBoxes = array.new<box>(), jHidden = array.new<box>())
 var array<Pt> zH = array.new<Pt>()
 var int fcFed = 0
 
@@ -1417,8 +1420,19 @@ var array<int>  segEnds  = array.new<int>()
 var array<Pt>   segPts   = array.new<Pt>()
 var array<line> segLines = array.new<line>()
 var int         segMinH  = -1
-var int         segFed   = 0
 var line        pendSeg  = na
+// 线段划分最近一次更新之前的端点数（-1 = 没有可撤回的）、最后一个端点和 segMinH，以及这次更新新画的线段、
+// 是否删掉了原来最后一段的线：第77课回退改掉了这次更新看过的最后一个笔端点时撤回（参考实现 SegmentBuilder.snap）
+var int         segSnapN    = -1
+var int         segSnapE    = -1
+var int         segSnapMinH = -1
+var array<line> segJLines   = array.new<line>()
+var bool        segJPop     = false
+// 线段层级、更高一级、zH 在处理这次更新新锁定的线段之前的状态，随这次更新一起撤回（参考实现 analyze 的 seg_snap）
+var Snap        segSnapLS   = na
+var Snap        segSnapLH   = na
+var int         segSnapZn   = 0
+var Pt          segSnapZp   = na
 
 // 分型标记
 if showFx and eng.newFx
@@ -1431,8 +1445,43 @@ int ps = eng.pts.size()
 // 同一根K线上回退之后可能紧接着成了新的一笔，所以按回退后的端点数比较
 if eng.rolled > 0
     if dbgOn and bar_index >= last_bar_index - dbgBars
-        log.info("第77课回退：删掉 " + str.tostring(eng.rolled) + " 个笔端点，撤回笔层级最后处理的那段走势")
+        log.info("第77课回退：删掉 " + str.tostring(eng.rolled) + " 个笔端点，撤回笔层级最后处理的那段走势和线段划分最近一次的更新")
     LB.undo(eng.pts)
+    // 线段划分最近一次更新看过的最后一个笔端点也被改掉了：撤回这次更新（参考实现 SegmentBuilder.undo），
+    // 以及线段层级、更高一级随后处理的线段
+    if segSnapN >= 0
+        for ln in segJLines
+            line.delete(ln)
+            segLines.pop()
+        while segEnds.size() > segSnapN
+            segEnds.pop()
+            segPts.pop()
+        if segSnapN > 0
+            if segEnds.size() < segSnapN
+                segEnds.push(segSnapE)
+                segPts.push(eng.pts.get(segSnapE))
+            segEnds.set(segSnapN - 1, segSnapE)
+            segPts.set(segSnapN - 1, eng.pts.get(segSnapE))
+        if segJPop and segSnapN >= 2
+            // 这次更新因延续撤销了原来的最后一段：把它画回来
+            Pt sa = segPts.get(segSnapN - 2)
+            Pt sb = segPts.get(segSnapN - 1)
+            segLines.push(line.new(sa.b, sa.p, sb.b, sb.p, color = segCol, width = 2))
+        segMinH := segSnapMinH
+        segSnapN := -1
+        segJLines.clear()
+        segJPop := false
+    if not na(segSnapLS)
+        LS.snap := segSnapLS
+        LS.undo(segPts)
+        while zH.size() > segSnapZn
+            zH.pop()
+        if segSnapZn > 0
+            zH.set(segSnapZn - 1, segSnapZp)
+        fcFed := na(LS.fc) ? 0 : LS.fc.size()      // LS.fc 也回到了处理之前
+        LH.snap := segSnapLH
+        LH.undo(zH)
+        segSnapLS := na
     lastPs -= eng.rolled
     if showBi and biCount > 0
         int nDel = 0
@@ -1471,9 +1520,10 @@ if ps > lastPs
         Pt qp = LB.lastP
         int m2 = segPts.get(segPts.size() - 1).isTop != qp.isTop ? segPts.size() - 1 : segPts.size() - 2
         if m2 >= LS.nextMove and m2 >= 0 and segPts.get(m2).b < qp.b
-            // 最后一段线段还没锁定、线段层级还没处理它：先试算进去（只算不画），判断完再撤回
-            LS.snapshot()
+            // 最后一段线段还没锁定、线段层级还没处理它：先试算进去（只算不画），判断完再撤回。
+            // 先设 dry 再记状态：试算不动线段层级的撤回记录（第77课回退时还要用）
             LS.dry := true
+            LS.snapshot()
             while LS.nextMove <= m2 - 1
                 LS.step(segPts, LS.nextMove)
             [k2, n2, c2] = LS.firstClass(segPts, m2, qp)
@@ -1481,7 +1531,16 @@ if ps > lastPs
             LS.dry := false
             if k2 > 0
                 LB.fcLb.set_text(LB.fcLb.get_text() + "\n区间套·段背驰")
+    segSnapN := -1
+    segSnapLS := na
     if lastIdx >= 0
+        // 一次更新最多撤销原有的最后一个端点（撤销后 segMinH 已设定，前面的端点不会再被撤销），
+        // 只剩起点时可能把起点后移：记下端点数、最后一个端点和 segMinH 就能撤回
+        segSnapN := segEnds.size()
+        segSnapE := segSnapN > 0 ? segEnds.get(segSnapN - 1) : -1
+        segSnapMinH := segMinH
+        segJLines.clear()
+        segJPop := false
         if segEnds.size() == 0
             segEnds.push(0)
             segPts.push(eng.pts.get(0))
@@ -1497,7 +1556,9 @@ if ps > lastPs
                 segPts.push(b)
                 segMinH := -1
                 if showSeg
-                    segLines.push(line.new(a.b, a.p, b.b, b.p, color = segCol, width = 2))
+                    line ln = line.new(a.b, a.p, b.b, b.p, color = segCol, width = 2)
+                    segLines.push(ln)
+                    segJLines.push(ln)
                     if segLines.size() > 500
                         segLines.shift()
             else if r == -2 and segEnds.size() == 1
@@ -1509,12 +1570,23 @@ if ps > lastPs
                 segPts.pop()
                 if showSeg and segLines.size() > 0
                     line.delete(segLines.pop())
+                    // 删掉的是这次新画的线段，还是原来的最后一段（撤回时要画回来）
+                    if segJLines.size() > 0
+                        segJLines.pop()
+                    else
+                        segJPop := true
             else
                 break
-        // 只把已被后续线段“锁定”的线段交给线段层级（最后一段仍可能因延续而被撤销）
-        int lockedLast = segPts.size() - 2
-        if lockedLast >= 1 and lockedLast > segFed
-            segFed := lockedLast
+        // 只把不会再被撤销的线段交给线段层级（参考实现 SegmentBuilder.locked）：最后一段可能因延续而被撤销；
+        // 撤销过一次之后（segMinH 已设定），下一个终点必须在 segMinH 之后，新的最后一个端点就不会再被撤销
+        int lockedLast = segPts.size() - (segMinH >= 0 ? 1 : 2)
+        if lockedLast > LS.nextMove
+            LS.snapshot()
+            segSnapLS := LS.snap
+            LH.snapshot()
+            segSnapLH := LH.snap
+            segSnapZn := zH.size()
+            segSnapZp := zH.size() > 0 ? zH.get(zH.size() - 1) : na
             LS.process(segPts, lockedLast)
             // 线段级别新出现的第一类买卖点 → 更高一级的次级别走势端点
             if not na(LS.fc) and LS.fc.size() > fcFed

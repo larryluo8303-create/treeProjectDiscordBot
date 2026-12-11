@@ -335,10 +335,15 @@ class SegmentBuilder:
     def __init__(self) -> None:
         self.ends: List[int] = []  # 线段端点在笔端点序列中的序号
         self.min_h = -1
+        self.snap: Optional[Tuple[int, int, int]] = None  # 最近一次 update 之前的 (端点数, 最后一个端点, min_h)
 
     def update(self, pts: Sequence[Pt], last: int) -> None:
         if last < 0:
+            self.snap = None
             return
+        # 一次 update 最多撤销原有的最后一个端点（撤销后 min_h 已设定，前面的端点不会再被撤销），
+        # 只剩起点时可能把起点后移：记下端点数、最后一个端点和 min_h 就能撤回
+        self.snap = (len(self.ends), self.ends[-1] if self.ends else -1, self.min_h)
         if not self.ends:
             self.ends.append(0)
         for _ in range(10):
@@ -353,6 +358,26 @@ class SegmentBuilder:
                 self.min_h = self.ends.pop()
             else:
                 break
+
+    def undo(self) -> None:
+        """撤回最近一次 update：第77课回退改掉的，正是它看过的最后一个笔端点（更早的端点已锁定，见 BiEngine.lock），
+        它据此确认或撤销的线段端点、记下的 min_h 都不再成立；等新端点确认后重新 update"""
+        if self.snap is None:
+            return
+        n, e, mh = self.snap
+        del self.ends[n:]
+        if n:
+            if len(self.ends) < n:
+                self.ends.append(e)
+            self.ends[-1] = e
+        self.min_h = mh
+        self.snap = None
+
+    def locked(self) -> int:
+        """不会再被撤销的最后一个线段端点在 ends 中的序号；线段层级只处理到这里。
+        最后一个端点只在新线段不足三笔就突破它时被撤销（第78课）；撤销过一次之后（min_h 已设定），
+        下一个终点必须在 min_h 之后，离它已不止三笔，它就不会再被撤销"""
+        return len(self.ends) - (1 if self.min_h >= 0 else 2)
 
 
 # ═══════════════════════════ 中枢 / 走势类型 / 买卖点（递推规则 f2）═══════════════════════════
@@ -1067,7 +1092,8 @@ def analyze(
     ls = Level("段", area, **opts)
     lh = Level("高", area, **opts)
     zh: List[Pt] = []  # 线段级别走势类型的端点（由线段级别第一类买卖点、盘整背驰点构成）
-    seg_fed = 0
+    # 线段层级、zh、更高一级在处理线段划分最近一次 update 新锁定的线段之前的状态，随这次 update 一起撤回
+    seg_snap = None
     last_ps = 0
     seg_pts: List[Pt] = []
     for i, (h, l) in enumerate(zip(high, low)):
@@ -1077,6 +1103,18 @@ def analyze(
             # 第77课回退：被改掉的端点那段走势，在笔层级的处理全部撤回，等新端点确认后重算。
             # 同一根K线上回退之后可能紧接着成了新的一笔，所以按回退后的端点数比较
             lb.undo()
+            # 线段划分最近一次 update 看过的最后一个笔端点也被改掉了：撤回这次 update，
+            # 以及线段层级、更高一级随后处理的线段
+            seg.undo()
+            if seg_snap is not None:
+                s_ls, s_lh, nz, zl = seg_snap
+                ls.undo(s_ls)
+                del zh[nz:]
+                if nz:
+                    zh[-1] = zl
+                lh.undo(s_lh)
+                seg_snap = None
+            seg_pts = [eng.pts[k] for k in seg.ends]
             last_ps -= eng.rolled
         if ps > last_ps:
             last_ps = ps
@@ -1102,9 +1140,10 @@ def analyze(
                             sg.note = (sg.note + " 区间套·段背驰").strip()
             seg.update(eng.pts, last)
             seg_pts = [eng.pts[k] for k in seg.ends]
-            locked = len(seg_pts) - 2  # 最后一段仍可能因延续而被撤销
-            if locked >= 1 and locked > seg_fed:
-                seg_fed = locked
+            locked = seg.locked()  # 最后一段可能因延续而被撤销时不交给线段层级
+            seg_snap = None
+            if locked > ls.next_move:
+                seg_snap = (ls.snapshot(), lh.snapshot(), len(zh), zh[-1] if zh else None)
                 n1 = len(ls.signals)
                 ls.process(seg_pts, locked)
                 # 递归再上一层（第35、84课 f2）：线段级别走势类型在第一类买卖点处完成
