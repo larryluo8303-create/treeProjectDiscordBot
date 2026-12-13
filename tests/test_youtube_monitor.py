@@ -700,3 +700,105 @@ class TestResendSummarySlashCommand:
             assert any("进行中" in s for s in statuses)
         finally:
             cog._resend_lock.release()
+
+
+# ── Shorts filtering ─────────────────────────────────────────────────────────
+
+
+def _entry(vid: str, title: str = "Title", kind: str = "watch") -> dict:
+    link = (
+        f"https://www.youtube.com/shorts/{vid}"
+        if kind == "shorts"
+        else f"https://www.youtube.com/watch?v={vid}"
+    )
+    return {"video_id": vid, "title": title, "link": link, "published": ""}
+
+
+class TestIsShort:
+    def test_shorts_link(self):
+        from bot.youtube_monitor import is_short
+        assert is_short(_entry("rQxuNJPz6OI", kind="shorts")) is True
+
+    def test_hashtag_shorts_title_case_insensitive(self):
+        from bot.youtube_monitor import is_short
+        assert is_short(_entry("a", "快讯 #Shorts")) is True
+        assert is_short(_entry("b", "快讯 #shorts")) is True
+        assert is_short(_entry("c", "快讯 #SHORTS")) is True
+
+    def test_regular_watch_link(self):
+        from bot.youtube_monitor import is_short
+        assert is_short(_entry("1TPe5CwrsTw", "盘后分析")) is False
+
+    def test_missing_fields(self):
+        from bot.youtube_monitor import is_short
+        assert is_short({}) is False
+
+
+class TestCheckForNewVideoShorts:
+    def _make_cog(self, last_video: dict):
+        from bot.youtube_monitor import YouTubeMonitorCog
+
+        cog = YouTubeMonitorCog(MagicMock())
+        cog._last_video = last_video
+        cog._ingest_video = AsyncMock(return_value=(0, ""))
+        cog._fetch_transcript_from_db = AsyncMock(return_value="")
+        cog._generate_and_post_summary = AsyncMock()
+
+        class _FakeResp:
+            status = 200
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+            async def text(self):
+                return "<feed/>"
+
+        session = MagicMock()
+        session.get.return_value = _FakeResp()
+        cog._get_session = AsyncMock(return_value=session)
+        return cog
+
+    async def _run(self, cog, entries):
+        with patch("bot.youtube_monitor.parse_feed", return_value=entries), \
+             patch("bot.youtube_monitor.YOUTUBE_LESSON_PUSH_CHANNELS", [67890]), \
+             patch("bot.youtube_monitor.YOUTUBE_AUTO_INGEST", False), \
+             patch("bot.youtube_monitor.create_youtube_lesson") as lesson, \
+             patch("bot.youtube_monitor._save_last_video") as save:
+            await cog._check_for_new_video()
+        return lesson, save
+
+    @pytest.mark.asyncio
+    async def test_short_latest_announces_older_unannounced_long_video(self):
+        cog = self._make_cog({"video_id": "old_long", "title": "old"})
+        entries = [
+            _entry("short1", "s1", "shorts"),
+            _entry("long_new", "新长视频"),
+            _entry("old_long", "old"),
+        ]
+        lesson, save = await self._run(cog, entries)
+        lesson.assert_called_once()
+        assert lesson.call_args.kwargs["title"] == "新长视频"
+        save.assert_called_once_with("long_new", "新长视频")
+        assert cog._last_video["video_id"] == "long_new"
+        cog._generate_and_post_summary.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_short_latest_with_already_announced_long_does_nothing(self):
+        cog = self._make_cog({"video_id": "long_old", "title": "old"})
+        entries = [_entry("short1", "s1", "shorts"), _entry("long_old", "old")]
+        lesson, save = await self._run(cog, entries)
+        lesson.assert_not_called()
+        save.assert_not_called()
+        cog._generate_and_post_summary.assert_not_called()
+        # Short must not overwrite the last announced long video
+        assert cog._last_video["video_id"] == "long_old"
+
+    @pytest.mark.asyncio
+    async def test_all_shorts_does_nothing(self):
+        cog = self._make_cog({"video_id": "long_old", "title": "old"})
+        entries = [_entry("s1", "a #Shorts"), _entry("s2", "b", "shorts")]
+        lesson, save = await self._run(cog, entries)
+        lesson.assert_not_called()
+        save.assert_not_called()
+        cog._generate_and_post_summary.assert_not_called()
+        assert cog._last_video["video_id"] == "long_old"
