@@ -107,6 +107,21 @@ def parse_feed(xml_text: str) -> list[dict]:
     return entries
 
 
+def is_short(entry: dict) -> bool:
+    """Return True if a feed entry is a YouTube Short.
+
+    Primary signal: YouTube's RSS gives Shorts a link of the form
+    ``https://www.youtube.com/shorts/<id>``, while long videos use
+    ``/watch?v=<id>``. Fallback: the title contains ``#Shorts``
+    (case-insensitive), for feeds where the link is not the shorts form.
+    """
+    link = entry.get("link") or ""
+    if "/shorts/" in link:
+        return True
+    title = entry.get("title") or ""
+    return "#shorts" in title.lower()
+
+
 # ── Lesson management helpers ───────────────────────────────────────────────
 
 def _cancel_youtube_lessons() -> int:
@@ -270,7 +285,22 @@ class YouTubeMonitorCog(commands.Cog):
             logger.warning("YouTube monitor: RSS feed returned no entries")
             return
 
-        latest = entries[0]
+        # Pick the newest non-Shorts entry; Shorts are never announced and
+        # never written to _last_video (it only tracks announced long videos).
+        latest = None
+        for entry in entries:
+            if is_short(entry):
+                logger.info(
+                    "YouTube monitor: skipping Short %s — %s",
+                    entry["video_id"], entry["title"],
+                )
+                continue
+            latest = entry
+            break
+        if latest is None:
+            logger.info("YouTube monitor: only Shorts in feed — nothing to announce")
+            return
+
         latest_id = latest["video_id"]
         logger.debug("YouTube monitor: latest video=%s title=%s", latest_id, latest["title"][:60])
 
