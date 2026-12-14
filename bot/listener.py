@@ -151,6 +151,8 @@ class MessageListener(commands.Cog):
         self._last_seen_dirty: bool = False
         self._save_periodic_task: asyncio.Task | None = None
         self._shutting_down: bool = False
+        # Strong refs for fire-and-forget background tasks
+        self._bg_tasks: set[asyncio.Task] = set()
 
     @commands.Cog.listener()
     async def on_ready(self):
@@ -621,6 +623,18 @@ class MessageListener(commands.Cog):
             and message.reference.message_id
         ):
             self._resolve_review_answered_by_owner(message.reference.message_id)
+        elif (
+            not message.author.bot
+            and message.author.id == OWNER_USER_ID
+            and message.guild is not None
+            and not self._bot_is_mentioned(message)
+        ):
+            # Plain owner message (no reply reference): maybe closes the single
+            # pending review in this channel from the last 15 minutes. Checked in
+            # the background (needs channel history); never blocks on_message.
+            task = asyncio.create_task(self._maybe_close_review_for_plain_reply(message))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
 
         # Auto-learn from owner's new posts — but if the owner @mentions the bot,
         # treat it as a query (skip learning, fall through to the normal reply path).
@@ -695,6 +709,36 @@ class MessageListener(commands.Cog):
                 logger.info("Review item %s closed: owner replied in channel", item.id)
         except Exception as exc:
             logger.debug("Could not resolve review for %s: %s", question_message_id, exc)
+
+    async def _maybe_close_review_for_plain_reply(self, message: discord.Message) -> None:
+        """Close the sole pending review the owner's plain message answers.
+
+        Same rule as the fallback path (plain_owner_message_answers). Any failure
+        leaves the item pending so the fallback history check decides.
+        """
+        try:
+            from bot.review_actions import (
+                OWNER_PLAIN_REPLY_WINDOW_SECONDS,
+                plain_owner_message_answers,
+            )
+            from bot.review_queue import review_queue
+            item = review_queue.sole_pending_in_window(
+                message.channel.id, message.created_at.timestamp(),
+                OWNER_PLAIN_REPLY_WINDOW_SECONDS)
+            if item is None:
+                return
+            earlier = [
+                m async for m in message.channel.history(
+                    after=discord.Object(id=item.message_id), before=message,
+                    limit=100, oldest_first=True)
+            ]
+            if len(earlier) >= 100:  # history truncated: cannot vouch, leave to fallback
+                return
+            if not plain_owner_message_answers(item, message, earlier):
+                return
+            review_queue.resolve_by_message_id(item.message_id, "owner_answered")
+        except Exception as exc:
+            logger.debug("Plain-reply review close skipped in %s: %s", message.channel.id, exc)
 
     async def _learn_owner_message(self, message: discord.Message) -> None:
         """Embed and store the owner's new message into ChromaDB."""

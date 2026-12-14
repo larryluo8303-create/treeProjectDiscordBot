@@ -236,6 +236,26 @@ class ReviewQueue:
                 return item
         return None
 
+    def sole_pending_in_window(
+        self,
+        channel_id: int,
+        before_epoch: float,
+        window_seconds: float,
+    ) -> ReviewItem | None:
+        """Peek (no mutation) at the pending item in a channel created within
+        ``window_seconds`` before ``before_epoch`` -- only if there is exactly one.
+
+        With zero or several candidates returns None: we never guess which
+        question an owner message answers; the timeout fallback decides per item.
+        """
+        candidates = [
+            i for i in self._items.values()
+            if i.status == "pending"
+            and i.channel_id == channel_id
+            and before_epoch - window_seconds <= i.created_at <= before_epoch
+        ]
+        return candidates[0] if len(candidates) == 1 else None
+
     def expire_stale(self, max_age_seconds: float, now: float | None = None) -> int:
         """Mark pending items older than ``max_age_seconds`` as expired.
 
