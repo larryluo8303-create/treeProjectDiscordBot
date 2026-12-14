@@ -231,23 +231,41 @@ def fallback_kind(item: ReviewItem, min_confidence: int = REVIEW_FALLBACK_MIN_CO
     return "auto_posted"
 
 
+# A plain owner message (no reply reference, no @asker) counts as the answer when
+# it lands within this window of the review item and no other member spoke in between.
+OWNER_PLAIN_REPLY_WINDOW_SECONDS = 15 * 60
+
+
 async def owner_already_replied(bot, item: ReviewItem) -> bool:
-    """True if the owner answered in the channel: a reply to the question, or a
-    message that @mentions the asker, posted after it."""
+    """True if the owner answered in the channel after the question.
+
+    Counts (a) a reply to the question or a message that @mentions the asker, at
+    any time; or (b) a plain owner message within OWNER_PLAIN_REPLY_WINDOW_SECONDS
+    of the item, provided no other member (not owner/bot/asker) posted in between.
+    """
     try:
         channel = await resolve_channel(bot, item.channel_id)
         if channel is None:
             return False
+        other_member_spoke = False
         async for msg in channel.history(
             after=discord.Object(id=item.message_id), limit=100, oldest_first=True,
         ):
-            if msg.author.bot or msg.author.id != OWNER_USER_ID:
+            if msg.author.bot:
+                continue
+            if msg.author.id != OWNER_USER_ID:
+                if msg.author.id != item.author_id:
+                    other_member_spoke = True
                 continue
             ref = msg.reference
             if ref is not None and ref.message_id == item.message_id:
                 return True
             if any(getattr(u, "id", None) == item.author_id for u in msg.mentions):
                 return True
+            if not other_member_spoke:
+                delta = msg.created_at.timestamp() - item.created_at
+                if delta <= OWNER_PLAIN_REPLY_WINDOW_SECONDS:
+                    return True
     except Exception as exc:
         logger.debug("Owner-reply check for %s failed: %s", item.id, exc)
     return False

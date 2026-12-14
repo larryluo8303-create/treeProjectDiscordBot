@@ -621,6 +621,16 @@ class MessageListener(commands.Cog):
             and message.reference.message_id
         ):
             self._resolve_review_answered_by_owner(message.reference.message_id)
+        elif (
+            not message.author.bot
+            and message.author.id == OWNER_USER_ID
+            and message.guild is not None
+            and not self._bot_is_mentioned(message)
+        ):
+            # Plain owner message (no reply reference): closes the latest pending
+            # review in this channel from the last 15 minutes.
+            self._resolve_recent_review_in_channel(
+                message.channel.id, message.created_at.timestamp())
 
         # Auto-learn from owner's new posts — but if the owner @mentions the bot,
         # treat it as a query (skip learning, fall through to the normal reply path).
@@ -695,6 +705,16 @@ class MessageListener(commands.Cog):
                 logger.info("Review item %s closed: owner replied in channel", item.id)
         except Exception as exc:
             logger.debug("Could not resolve review for %s: %s", question_message_id, exc)
+
+    @staticmethod
+    def _resolve_recent_review_in_channel(channel_id: int, message_epoch: float) -> None:
+        try:
+            from bot.review_actions import OWNER_PLAIN_REPLY_WINDOW_SECONDS
+            from bot.review_queue import review_queue
+            review_queue.resolve_recent_pending_in_channel(
+                channel_id, message_epoch, OWNER_PLAIN_REPLY_WINDOW_SECONDS)
+        except Exception as exc:
+            logger.debug("Could not resolve recent review in %s: %s", channel_id, exc)
 
     async def _learn_owner_message(self, message: discord.Message) -> None:
         """Embed and store the owner's new message into ChromaDB."""

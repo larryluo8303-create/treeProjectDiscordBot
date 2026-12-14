@@ -412,21 +412,34 @@ def _history_channel(messages):
     return channel
 
 
-def _owner_msg(*, reply_to=None, mentions=()):
+def _ts(item, offset):
+    return datetime.fromtimestamp(item.created_at + offset, tz=timezone.utc)
+
+
+def _owner_msg(*, reply_to=None, mentions=(), created_at=None):
     return SimpleNamespace(
         author=SimpleNamespace(id=42, bot=False),
         reference=SimpleNamespace(message_id=reply_to) if reply_to else None,
         mentions=[SimpleNamespace(id=m) for m in mentions],
+        created_at=created_at or datetime.fromtimestamp(0, tz=timezone.utc),
+    )
+
+
+def _member_msg(author_id, created_at):
+    return SimpleNamespace(
+        author=SimpleNamespace(id=author_id, bot=False), reference=None,
+        mentions=[], created_at=created_at,
     )
 
 
 @pytest.mark.asyncio
 class TestOwnerAlreadyReplied:
-    async def _check(self, queue, monkeypatch, messages):
+    async def _run(self, queue, monkeypatch, build):
         monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
-        monkeypatch.setattr(ra, "resolve_channel", AsyncMock(return_value=_history_channel(messages)))
-        item = _add(queue)
-        return item, await _real_owner_already_replied(MagicMock(), item)
+        item = _add(queue)  # author_id=5
+        monkeypatch.setattr(ra, "resolve_channel", AsyncMock(
+            return_value=_history_channel(build(item))))
+        return await _real_owner_already_replied(MagicMock(), item)
 
     async def test_reply_reference_counts(self, queue, monkeypatch):
         monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
@@ -436,12 +449,78 @@ class TestOwnerAlreadyReplied:
         assert await _real_owner_already_replied(MagicMock(), item) is True
 
     async def test_mention_of_asker_counts(self, queue, monkeypatch):
-        _, replied = await self._check(queue, monkeypatch, [_owner_msg(mentions=(5,))])
-        assert replied is True
+        assert await self._run(queue, monkeypatch,
+                               lambda i: [_owner_msg(mentions=(5,), created_at=_ts(i, 60))]) is True
 
-    async def test_unrelated_owner_post_does_not_count(self, queue, monkeypatch):
-        _, replied = await self._check(queue, monkeypatch, [_owner_msg()])
-        assert replied is False
+    async def test_reference_counts_outside_window_and_after_other_member(self, queue, monkeypatch):
+        # explicit reply is not subject to the plain-reply time window / intermediates
+        def build(i):
+            return [_member_msg(9, _ts(i, 30)),
+                    _owner_msg(reply_to=i.message_id, created_at=_ts(i, 3600))]
+        assert await self._run(queue, monkeypatch, build) is True
+
+    async def test_plain_owner_message_within_window_counts(self, queue, monkeypatch):
+        # the 2026-12-14 ally scenario: owner answers 1 minute later, no reference
+        assert await self._run(queue, monkeypatch,
+                               lambda i: [_owner_msg(created_at=_ts(i, 60))]) is True
+
+    async def test_asker_followup_does_not_block(self, queue, monkeypatch):
+        def build(i):
+            return [_member_msg(5, _ts(i, 20)), _owner_msg(created_at=_ts(i, 60))]
+        assert await self._run(queue, monkeypatch, build) is True
+
+    async def test_plain_owner_message_outside_window_does_not_count(self, queue, monkeypatch):
+        offset = ra.OWNER_PLAIN_REPLY_WINDOW_SECONDS + 60
+        assert await self._run(queue, monkeypatch,
+                               lambda i: [_owner_msg(created_at=_ts(i, offset))]) is False
+
+    async def test_other_member_in_between_blocks_plain_reply(self, queue, monkeypatch):
+        # Replaces the old "unrelated owner post" case: an owner post with no
+        # reference/mention now counts only when no other member spoke in between.
+        def build(i):
+            return [_member_msg(9, _ts(i, 20)), _owner_msg(created_at=_ts(i, 60))]
+        assert await self._run(queue, monkeypatch, build) is False
+
+    async def test_other_member_after_owner_message_does_not_matter(self, queue, monkeypatch):
+        def build(i):
+            return [_owner_msg(created_at=_ts(i, 60)), _member_msg(9, _ts(i, 90))]
+        assert await self._run(queue, monkeypatch, build) is True
+
+
+class TestResolveRecentPendingInChannel:
+    def _item(self, q, channel_id, age, mid):
+        item = q.add(channel_id=channel_id, channel_name="c", message_id=mid,
+                     author_name="m", author_id=5, question="q", draft_answer="d",
+                     confidence=5)
+        item.created_at = 10_000 - age
+        return item
+
+    def test_closes_only_most_recent_in_window(self, queue):
+        old = self._item(queue, 1, 600, 1)
+        new = self._item(queue, 1, 60, 2)
+        got = queue.resolve_recent_pending_in_channel(1, 10_000, 900)
+        assert got is new and new.status == "owner_answered"
+        assert old.status == "pending"
+
+    def test_outside_window_returns_none(self, queue):
+        item = self._item(queue, 1, 901, 1)
+        assert queue.resolve_recent_pending_in_channel(1, 10_000, 900) is None
+        assert item.status == "pending"
+
+    def test_other_channel_returns_none(self, queue):
+        item = self._item(queue, 2, 60, 1)
+        assert queue.resolve_recent_pending_in_channel(1, 10_000, 900) is None
+        assert item.status == "pending"
+
+    def test_no_pending_returns_none(self, queue):
+        item = self._item(queue, 1, 60, 1)
+        item.status = "approved"
+        assert queue.resolve_recent_pending_in_channel(1, 10_000, 900) is None
+
+    def test_item_created_after_message_not_closed(self, queue):
+        item = self._item(queue, 1, -60, 1)
+        assert queue.resolve_recent_pending_in_channel(1, 10_000, 900) is None
+        assert item.status == "pending"
 
 
 @pytest.mark.asyncio
