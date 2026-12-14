@@ -449,6 +449,11 @@ class TestOwnerAlreadyReplied:
             return_value=_history_channel([_owner_msg(reply_to=item.message_id)])))
         assert await _real_owner_already_replied(MagicMock(), item) is True
 
+    async def test_reply_to_other_message_does_not_count(self, queue, monkeypatch):
+        assert await self._run(
+            queue, monkeypatch,
+            lambda i: [_owner_msg(reply_to=i.message_id + 999, created_at=_ts(i, 60))]) is False
+
     async def test_mention_of_asker_counts(self, queue, monkeypatch):
         assert await self._run(queue, monkeypatch,
                                lambda i: [_owner_msg(mentions=(5,), created_at=_ts(i, 60))]) is True
@@ -584,6 +589,16 @@ class TestPlainOwnerMessageAnswers:
         assert not ra.plain_owner_message_answers(
             item, _owner_msg(mentions=(9,), created_at=_ts(item, 60)), [])
 
+    def test_reply_to_other_message_does_not_count(self, queue):
+        item = _add(queue)
+        assert not ra.plain_owner_message_answers(
+            item, _owner_msg(reply_to=item.message_id + 999, created_at=_ts(item, 60)), [])
+
+    def test_reply_to_item_itself_not_broken(self, queue):
+        item = _add(queue)
+        assert ra.plain_owner_message_answers(
+            item, _owner_msg(reply_to=item.message_id, created_at=_ts(item, 60)), [])
+
 
 @pytest.mark.asyncio
 class TestListenerPlainReplyClose:
@@ -630,6 +645,12 @@ class TestListenerPlainReplyClose:
     async def test_history_error_keeps_pending(self, setup, queue):
         listener, item, make = setup
         await listener._maybe_close_review_for_plain_reply(make([], raises=True))
+        assert queue.get(item.id).status == "pending"
+
+    async def test_full_history_page_keeps_pending(self, setup, queue):
+        listener, item, make = setup
+        earlier = [_member_msg(5, _ts(item, 10)) for _ in range(100)]  # asker only
+        await listener._maybe_close_review_for_plain_reply(make(earlier))
         assert queue.get(item.id).status == "pending"
 
     async def test_multiple_pending_closes_none(self, setup, queue):

@@ -252,7 +252,12 @@ def plain_owner_message_answers(item: ReviewItem, owner_msg, earlier_msgs) -> bo
     Only if it is within OWNER_PLAIN_REPLY_WINDOW_SECONDS of the item, it does not
     @mention anyone other than the asker, and no other member (not owner/bot/asker)
     spoke in ``earlier_msgs`` (messages between the question and the owner message).
+    A message that replies to some *other* message is not an answer to this item
+    (a reference to the item itself is handled by the caller's own check).
     """
+    ref = getattr(owner_msg, "reference", None)
+    if ref is not None and getattr(ref, "message_id", None) != item.message_id:
+        return False
     if owner_msg.created_at.timestamp() - item.created_at > OWNER_PLAIN_REPLY_WINDOW_SECONDS:
         return False
     if any(getattr(u, "id", None) != item.author_id for u in owner_msg.mentions):
