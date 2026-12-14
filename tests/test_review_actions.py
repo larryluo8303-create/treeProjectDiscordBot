@@ -437,6 +437,7 @@ class TestOwnerAlreadyReplied:
     async def _run(self, queue, monkeypatch, build):
         monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
         item = _add(queue)  # author_id=5
+        item.created_at = 1_000_000.0
         monkeypatch.setattr(ra, "resolve_channel", AsyncMock(
             return_value=_history_channel(build(item))))
         return await _real_owner_already_replied(MagicMock(), item)
@@ -481,13 +482,27 @@ class TestOwnerAlreadyReplied:
             return [_member_msg(9, _ts(i, 20)), _owner_msg(created_at=_ts(i, 60))]
         assert await self._run(queue, monkeypatch, build) is False
 
+    async def test_mention_of_other_member_does_not_count(self, queue, monkeypatch):
+        assert await self._run(queue, monkeypatch,
+                               lambda i: [_owner_msg(mentions=(9,), created_at=_ts(i, 60))]) is False
+
+    async def test_mention_of_asker_among_others_still_counts(self, queue, monkeypatch):
+        assert await self._run(queue, monkeypatch,
+                               lambda i: [_owner_msg(mentions=(9, 5), created_at=_ts(i, 60))]) is True
+
+    async def test_boundary_900_counts_901_does_not(self, queue, monkeypatch):
+        assert await self._run(queue, monkeypatch,
+                               lambda i: [_owner_msg(created_at=_ts(i, 900))]) is True
+        assert await self._run(queue, monkeypatch,
+                               lambda i: [_owner_msg(created_at=_ts(i, 901))]) is False
+
     async def test_other_member_after_owner_message_does_not_matter(self, queue, monkeypatch):
         def build(i):
             return [_owner_msg(created_at=_ts(i, 60)), _member_msg(9, _ts(i, 90))]
         assert await self._run(queue, monkeypatch, build) is True
 
 
-class TestResolveRecentPendingInChannel:
+class TestSolePendingInWindow:
     def _item(self, q, channel_id, age, mid):
         item = q.add(channel_id=channel_id, channel_name="c", message_id=mid,
                      author_name="m", author_id=5, question="q", draft_answer="d",
@@ -495,32 +510,143 @@ class TestResolveRecentPendingInChannel:
         item.created_at = 10_000 - age
         return item
 
-    def test_closes_only_most_recent_in_window(self, queue):
-        old = self._item(queue, 1, 600, 1)
-        new = self._item(queue, 1, 60, 2)
-        got = queue.resolve_recent_pending_in_channel(1, 10_000, 900)
-        assert got is new and new.status == "owner_answered"
-        assert old.status == "pending"
-
-    def test_outside_window_returns_none(self, queue):
-        item = self._item(queue, 1, 901, 1)
-        assert queue.resolve_recent_pending_in_channel(1, 10_000, 900) is None
+    def test_single_candidate_returned_without_mutation(self, queue):
+        item = self._item(queue, 1, 60, 1)
+        assert queue.sole_pending_in_window(1, 10_000, 900) is item
         assert item.status == "pending"
+
+    def test_multiple_candidates_returns_none(self, queue):
+        a = self._item(queue, 1, 600, 1)
+        b = self._item(queue, 1, 60, 2)
+        assert queue.sole_pending_in_window(1, 10_000, 900) is None
+        assert a.status == b.status == "pending"
+
+    def test_old_item_outside_window_not_counted_as_second(self, queue):
+        self._item(queue, 1, 2000, 1)
+        new = self._item(queue, 1, 60, 2)
+        assert queue.sole_pending_in_window(1, 10_000, 900) is new
+
+    def test_boundary_exactly_900_seconds_included(self, queue):
+        item = self._item(queue, 1, 900, 1)
+        assert queue.sole_pending_in_window(1, 10_000, 900) is item
+
+    def test_901_seconds_excluded(self, queue):
+        self._item(queue, 1, 901, 1)
+        assert queue.sole_pending_in_window(1, 10_000, 900) is None
 
     def test_other_channel_returns_none(self, queue):
-        item = self._item(queue, 2, 60, 1)
-        assert queue.resolve_recent_pending_in_channel(1, 10_000, 900) is None
-        assert item.status == "pending"
+        self._item(queue, 2, 60, 1)
+        assert queue.sole_pending_in_window(1, 10_000, 900) is None
 
-    def test_no_pending_returns_none(self, queue):
+    def test_non_pending_returns_none(self, queue):
         item = self._item(queue, 1, 60, 1)
         item.status = "approved"
-        assert queue.resolve_recent_pending_in_channel(1, 10_000, 900) is None
+        assert queue.sole_pending_in_window(1, 10_000, 900) is None
 
-    def test_item_created_after_message_not_closed(self, queue):
-        item = self._item(queue, 1, -60, 1)
-        assert queue.resolve_recent_pending_in_channel(1, 10_000, 900) is None
-        assert item.status == "pending"
+    def test_item_created_after_message_not_counted(self, queue):
+        self._item(queue, 1, -60, 1)
+        assert queue.sole_pending_in_window(1, 10_000, 900) is None
+
+
+class TestPlainOwnerMessageAnswers:
+    @pytest.fixture(autouse=True)
+    def _owner(self, monkeypatch):
+        monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
+
+    def test_within_window_counts(self, queue):
+        item = _add(queue)
+        assert ra.plain_owner_message_answers(item, _owner_msg(created_at=_ts(item, 60)), [])
+
+    def test_exactly_900_seconds_counts(self, queue):
+        item = _add(queue)
+        item.created_at = 1_000_000.0  # avoid float/microsecond rounding at the edge
+        assert ra.plain_owner_message_answers(item, _owner_msg(created_at=_ts(item, 900)), [])
+
+    def test_901_seconds_does_not(self, queue):
+        item = _add(queue)
+        item.created_at = 1_000_000.0
+        assert not ra.plain_owner_message_answers(item, _owner_msg(created_at=_ts(item, 901)), [])
+
+    def test_other_member_earlier_blocks(self, queue):
+        item = _add(queue)
+        assert not ra.plain_owner_message_answers(
+            item, _owner_msg(created_at=_ts(item, 60)), [_member_msg(9, _ts(item, 20))])
+
+    def test_asker_and_bot_earlier_do_not_block(self, queue):
+        item = _add(queue)
+        bot_msg = SimpleNamespace(author=SimpleNamespace(id=7, bot=True))
+        assert ra.plain_owner_message_answers(
+            item, _owner_msg(created_at=_ts(item, 60)),
+            [_member_msg(5, _ts(item, 20)), bot_msg])
+
+    def test_mention_of_other_member_does_not_count(self, queue):
+        item = _add(queue)
+        assert not ra.plain_owner_message_answers(
+            item, _owner_msg(mentions=(9,), created_at=_ts(item, 60)), [])
+
+
+@pytest.mark.asyncio
+class TestListenerPlainReplyClose:
+    """MessageListener._maybe_close_review_for_plain_reply (integration)."""
+
+    @pytest.fixture
+    def setup(self, queue, monkeypatch):
+        from bot import review_queue as rq
+        from bot.listener import MessageListener
+        monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
+        monkeypatch.setattr(rq, "review_queue", queue)
+        item = _add(queue)
+        item.created_at = 1_000_000.0
+        listener = MessageListener.__new__(MessageListener)
+
+        def make(earlier, offset=60, mentions=(), raises=False):
+            msg = _owner_msg(mentions=mentions, created_at=_ts(item, offset))
+            msg.channel = SimpleNamespace(id=item.channel_id)
+            if raises:
+                def history(**kw):
+                    raise RuntimeError("boom")
+                msg.channel.history = history
+            else:
+                msg.channel.history = _history_channel(earlier).history
+            return msg
+        return listener, item, make
+
+    async def test_closes_when_clean(self, setup, queue):
+        listener, item, make = setup
+        await listener._maybe_close_review_for_plain_reply(make([]))
+        assert queue.get(item.id).status == "owner_answered"
+
+    async def test_other_member_between_keeps_pending(self, setup, queue):
+        listener, item, make = setup
+        await listener._maybe_close_review_for_plain_reply(
+            make([_member_msg(9, _ts(item, 20))]))
+        assert queue.get(item.id).status == "pending"
+
+    async def test_mention_of_other_keeps_pending(self, setup, queue):
+        listener, item, make = setup
+        await listener._maybe_close_review_for_plain_reply(make([], mentions=(9,)))
+        assert queue.get(item.id).status == "pending"
+
+    async def test_history_error_keeps_pending(self, setup, queue):
+        listener, item, make = setup
+        await listener._maybe_close_review_for_plain_reply(make([], raises=True))
+        assert queue.get(item.id).status == "pending"
+
+    async def test_multiple_pending_closes_none(self, setup, queue):
+        listener, item, make = setup
+        other = _add(queue)
+        other.message_id = item.message_id + 1
+        other.created_at = item.created_at + 10
+        await listener._maybe_close_review_for_plain_reply(make([]))
+        assert queue.get(item.id).status == "pending"
+        assert queue.get(other.id).status == "pending"
+
+    async def test_boundary_900_closes_901_does_not(self, setup, queue):
+        listener, item, make = setup
+        await listener._maybe_close_review_for_plain_reply(make([], offset=901))
+        assert queue.get(item.id).status == "pending"
+        await listener._maybe_close_review_for_plain_reply(make([], offset=900))
+        assert queue.get(item.id).status == "owner_answered"
 
 
 @pytest.mark.asyncio

@@ -236,31 +236,25 @@ class ReviewQueue:
                 return item
         return None
 
-    def resolve_recent_pending_in_channel(
+    def sole_pending_in_window(
         self,
         channel_id: int,
         before_epoch: float,
         window_seconds: float,
-        status: str = "owner_answered",
     ) -> ReviewItem | None:
-        """Close the most recent pending item in a channel created within
-        ``window_seconds`` before ``before_epoch``. Returns it, or None."""
+        """Peek (no mutation) at the pending item in a channel created within
+        ``window_seconds`` before ``before_epoch`` -- only if there is exactly one.
+
+        With zero or several candidates returns None: we never guess which
+        question an owner message answers; the timeout fallback decides per item.
+        """
         candidates = [
             i for i in self._items.values()
             if i.status == "pending"
             and i.channel_id == channel_id
             and before_epoch - window_seconds <= i.created_at <= before_epoch
         ]
-        if not candidates:
-            return None
-        item = max(candidates, key=lambda i: i.created_at)
-        item.status = status
-        item.final_answer = ""
-        item.reviewed_at = time.time()
-        self._save()
-        logger.info("Review queue: item %s closed as %s (owner plain reply in channel %s)",
-                    item.id, status, channel_id)
-        return item
+        return candidates[0] if len(candidates) == 1 else None
 
     def expire_stale(self, max_age_seconds: float, now: float | None = None) -> int:
         """Mark pending items older than ``max_age_seconds`` as expired.
