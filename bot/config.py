@@ -793,6 +793,9 @@ WATCHLIST_DM_DELAY_SECONDS: float = float(os.getenv("WATCHLIST_DM_DELAY_SECONDS"
 # Knowledge-gap lessons — weekly DM of unanswered questions, owner replies by voice
 # ---------------------------------------------------------------------------
 GAP_LESSON_ENABLED: bool = _env_bool("GAP_LESSON_ENABLED", "true")
+
+# Mirror member<->bot DM conversations to the owner (owner<->bot DMs excluded)
+DM_MIRROR_ENABLED: bool = _env_bool("DM_MIRROR_ENABLED", "true")
 GAP_LESSON_WEEKDAY: int = int(os.getenv("GAP_LESSON_WEEKDAY", "6"))  # 0=Mon … 6=Sun (ET)
 GAP_LESSON_HOUR_ET: int = int(os.getenv("GAP_LESSON_HOUR_ET", "19"))
 GAP_LESSON_COUNT: int = int(os.getenv("GAP_LESSON_COUNT", "5"))

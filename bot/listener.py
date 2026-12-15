@@ -43,6 +43,7 @@ from bot.config import (
     OFFLINE_BACKFILL_MAX_PER_CHANNEL,
     OFFLINE_BACKFILL_OWNER_REPLY_WINDOW_MINUTES,
     OFFLINE_LAST_SEEN_FILE,
+    DM_MIRROR_ENABLED,
     OWNER_USER_ID,
     PROMO_CHANNEL_IDS,
     PROMO_ENABLED,
@@ -61,6 +62,7 @@ from bot.config import (
     SOURCE_CITATIONS_MAX,
     get_locale,
 )
+from bot.dm_mirror import DMMirrorState, format_mirror
 from bot.confidence import is_fallback_answer, is_signal_query, route_answer
 from bot.feature_flags import is_feature_enabled_for_channel
 from bot.promo_config import (
@@ -153,6 +155,7 @@ class MessageListener(commands.Cog):
         self._shutting_down: bool = False
         # Strong refs for fire-and-forget background tasks
         self._bg_tasks: set[asyncio.Task] = set()
+        self._dm_mirror_state = DMMirrorState()
 
     @commands.Cog.listener()
     async def on_ready(self):
@@ -600,8 +603,58 @@ class MessageListener(commands.Cog):
 
     # ── Event handler ────────────────────────────────────────────────────────
 
+    def _maybe_mirror_dm(self, message: discord.Message) -> None:
+        """Schedule a DM mirror to the owner. Never raises."""
+        try:
+            if not DM_MIRROR_ENABLED or not OWNER_USER_ID:
+                return
+            channel = message.channel
+            if not isinstance(channel, discord.DMChannel) or message.guild is not None:
+                return
+            bot_user = self.bot.user
+            recipient = getattr(channel, "recipient", None)
+            direction = self._dm_mirror_state.decide(
+                message_id=message.id,
+                channel_id=channel.id,
+                author_id=message.author.id,
+                author_is_bot=message.author.bot,
+                bot_id=bot_user.id if bot_user else 0,
+                owner_id=OWNER_USER_ID,
+                recipient_id=recipient.id if recipient else None,
+                content=message.content,
+                has_attachments=bool(message.attachments),
+            )
+            if direction is None:
+                return
+            who = recipient if direction == "bot" and recipient else message.author
+            text = format_mirror(
+                direction=direction,
+                display_name=getattr(who, "display_name", None) or who.name,
+                username=who.name,
+                content=message.content,
+                attachment_urls=[a.url for a in message.attachments],
+                created_at=message.created_at,
+                embeds=[
+                    (e.title, e.description, [(f.name, f.value) for f in e.fields])
+                    for e in message.embeds
+                ],
+            )
+            task = asyncio.create_task(self._send_dm_mirror(text))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+        except Exception:
+            logger.exception("DM mirror setup failed")
+
+    async def _send_dm_mirror(self, text: str) -> None:
+        try:
+            owner = self.bot.get_user(OWNER_USER_ID) or await self.bot.fetch_user(OWNER_USER_ID)
+            await owner.send(text, allowed_mentions=discord.AllowedMentions.none())
+        except Exception as e:
+            logger.warning("DM mirror forward failed: %s", e)
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
+        self._maybe_mirror_dm(message)
         if isinstance(message.channel, (discord.DMChannel, discord.GroupChannel)):
             from bot.views_summary import remember_owner_private_channel
             remember_owner_private_channel(message)

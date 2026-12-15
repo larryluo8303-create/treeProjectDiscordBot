@@ -380,6 +380,13 @@ class ReviewView(discord.ui.View):
             logger.info("Review timed out for message %s", self.original_message.id)
 
 
+def channel_label(channel) -> str:
+    """Channel field text: DM questions have no channel mention to render."""
+    if isinstance(channel, discord.DMChannel):
+        return "私信 (DM)"
+    return f"<#{channel.id}>"
+
+
 async def send_for_review(
     bot: discord.Client,
     original_message: discord.Message,
@@ -444,7 +451,7 @@ async def send_for_review(
     )
     embed.add_field(
         name="Channel",
-        value=f"<#{original_message.channel.id}>",
+        value=channel_label(original_message.channel),
         inline=True,
     )
     embed.add_field(
@@ -541,7 +548,7 @@ async def notify_owner_auto_reply(
     )
     embed.add_field(
         name="频道",
-        value=f"<#{original_message.channel.id}>",
+        value=channel_label(original_message.channel),
         inline=True,
     )
     embed.add_field(
