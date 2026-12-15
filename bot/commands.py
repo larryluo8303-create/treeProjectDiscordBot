@@ -58,6 +58,7 @@ from bot.config import (
     TARGET_CHANNEL_IDS,
     VIP_ROLE_IDS,
 )
+from bot import dm_mirror
 from bot.health import uptime_seconds
 from bot.promo_config import (
     get_signal_product_embed,
@@ -923,6 +924,58 @@ class PromotionCommands(commands.Cog):
                 inline=False,
             )
         await interaction.response.send_message(embed=embed)
+
+    # ── /dm_history (owner only) ───────────────────────────────────────────
+
+    @app_commands.command(name="dm_history", description="（群主）查看与某成员的私信记录")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.describe(user="要查看的成员", limit="条数（1-100，默认 30）")
+    async def dm_history_cmd(
+        self,
+        interaction: discord.Interaction,
+        user: discord.User,
+        limit: int = 30,
+    ) -> None:
+        if not _is_owner(interaction):
+            await interaction.response.send_message("只有频道主可以使用此命令。", ephemeral=True)
+            return
+        limit = max(1, min(100, limit))
+        await interaction.response.defer(ephemeral=True)
+        no_record = f"没有与 {user.display_name} 的私信记录。"
+        try:
+            dm = await user.create_dm()
+            msgs = [m async for m in dm.history(limit=limit)]
+        except Exception as e:
+            logger.warning("dm_history fetch failed: %s", e)
+            await interaction.followup.send(no_record, ephemeral=True)
+            return
+        if not msgs:
+            await interaction.followup.send(no_record, ephemeral=True)
+            return
+        msgs.sort(key=lambda m: m.created_at)
+        text = "\n\n".join(
+            dm_mirror.render_history_line(
+                created_at=m.created_at,
+                sender=m.author.display_name,
+                content=m.content,
+                embeds=[(e.title, e.description) for e in m.embeds],
+                attachment_urls=[a.url for a in m.attachments],
+            )
+            for m in msgs
+        )
+        summary = dm_mirror.summarize_range(msgs[0].created_at, msgs[-1].created_at, len(msgs))
+        try:
+            if len(text) <= dm_mirror.INLINE_LIMIT:
+                await interaction.followup.send(f"{summary}\n\n{text}", ephemeral=True)
+            else:
+                file = discord.File(io.BytesIO(text.encode("utf-8")), filename="dm_history.txt")
+                await interaction.followup.send(summary, file=file, ephemeral=True)
+        except Exception as e:
+            logger.warning("dm_history send failed: %s", e)
+            try:
+                await interaction.followup.send("发送私信记录失败，请稍后重试。", ephemeral=True)
+            except Exception:
+                pass
 
 
 class BotCommands(commands.Cog):
