@@ -927,14 +927,30 @@ class PromotionCommands(commands.Cog):
 
     # ── /dm_history (owner only) ───────────────────────────────────────────
 
+    async def dm_history_user_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        if not _is_owner(interaction):
+            return []
+        try:
+            found = dm_mirror.search_members(self.bot.guilds, current)
+        except Exception as e:
+            logger.warning("dm_history autocomplete failed: %s", e)
+            return []
+        return [app_commands.Choice(name=n, value=v) for n, v in found]
+
     @app_commands.command(name="dm_history", description="（群主）查看与某成员的私信记录")
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.allowed_installs(guilds=True, users=False)
-    @app_commands.describe(user="要查看的成员", limit="条数（1-100，默认 30）")
+    @app_commands.autocomplete(user=dm_history_user_autocomplete)
+    @app_commands.describe(
+        user="要查看的成员（打字搜索，或输入 @用户名 / 数字 ID）",
+        limit="条数（1-100，默认 30）",
+    )
     async def dm_history_cmd(
         self,
         interaction: discord.Interaction,
-        user: discord.User,
+        user: str,
         limit: int = 30,
     ) -> None:
         if not _is_owner(interaction):
@@ -942,6 +958,19 @@ class PromotionCommands(commands.Cog):
             return
         limit = max(1, min(100, limit))
         await interaction.response.defer(ephemeral=True)
+        try:
+            target = await dm_mirror.resolve_member(self.bot, user)
+        except Exception as e:
+            logger.warning("dm_history resolve failed: %s", e)
+            target = None
+        if target is None:
+            await interaction.followup.send(
+                "找不到该成员。请换个写法：在输入框打字后从候选中选择、输入 @用户名，或输入数字 ID。"
+                "（显示名重名时无法识别，请用 @用户名 或 ID。）",
+                ephemeral=True,
+            )
+            return
+        user = target
         no_record = f"没有与 {user.display_name} 的私信记录。"
         try:
             dm = await user.create_dm()

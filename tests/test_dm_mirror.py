@@ -275,12 +275,23 @@ def _cmd():
     return PromotionCommands(MagicMock()).dm_history_cmd.callback
 
 
+def _cog_for(u):
+    """Cog whose bot resolves the string '777' to user object ``u``."""
+    cog = MagicMock()
+    cog.bot.guilds = []
+    cog.bot.get_user = MagicMock(return_value=u)
+    cog.bot.fetch_user = AsyncMock(return_value=u)
+    return cog
+
+
 async def test_dm_history_owner_gate(monkeypatch):
     monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
     i = _interaction(MEMBER)
     u, _ = _user_with([])
-    cog = MagicMock()
-    await _cmd()(cog, i, u)
+    cog = _cog_for(u)
+    await _cmd()(cog, i, "777")
+    cog.bot.get_user.assert_not_called()
+    cog.bot.fetch_user.assert_not_awaited()
     i.response.send_message.assert_awaited_once()
     assert i.response.send_message.await_args.kwargs["ephemeral"] is True
     i.response.defer.assert_not_awaited()
@@ -291,7 +302,7 @@ async def test_dm_history_renders_chronologically_and_clamps(monkeypatch):
     monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
     i = _interaction(OWNER)
     u, dm = _user_with([_hist_msg(5, "second"), _hist_msg(1, "first")])
-    await _cmd()(MagicMock(), i, u, limit=9999)
+    await _cmd()(_cog_for(u), i, "777", limit=9999)
     dm.history.assert_called_once_with(limit=100)
     i.response.defer.assert_awaited_once_with(ephemeral=True)
     sent = i.followup.send.await_args
@@ -305,7 +316,7 @@ async def test_dm_history_long_goes_to_file(monkeypatch):
     monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
     i = _interaction(OWNER)
     u, _ = _user_with([_hist_msg(1, "y" * 1000), _hist_msg(2, "z" * 1000)])
-    await _cmd()(MagicMock(), i, u)
+    await _cmd()(_cog_for(u), i, "777")
     kw = i.followup.send.await_args.kwargs
     assert isinstance(kw["file"], discord.File) and kw["ephemeral"] is True
     assert "共 2 条" in i.followup.send.await_args.args[0]
@@ -315,7 +326,7 @@ async def test_dm_history_empty_and_error(monkeypatch):
     monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
     for u in (_user_with([])[0], _user_with(exc=discord.Forbidden(MagicMock(), "no"))[0]):
         i = _interaction(OWNER)
-        await _cmd()(MagicMock(), i, u)
+        await _cmd()(_cog_for(u), i, "777")
         assert "没有" in i.followup.send.await_args.args[0]
 
 
@@ -323,7 +334,7 @@ async def test_dm_history_limit_floor(monkeypatch):
     monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
     i = _interaction(OWNER)
     u, dm = _user_with([])
-    await _cmd()(MagicMock(), i, u, limit=-5)
+    await _cmd()(_cog_for(u), i, "777", limit=-5)
     dm.history.assert_called_once_with(limit=1)
 
 
@@ -333,7 +344,9 @@ async def test_dm_history_fails_closed_when_owner_unset(monkeypatch):
     for uid in (MEMBER, 0):
         i = _interaction(uid)
         u, _ = _user_with([])
-        await _cmd()(MagicMock(), i, u)
+        cog = _cog_for(u)
+        await _cmd()(cog, i, "777")
+        cog.bot.get_user.assert_not_called()
         i.response.send_message.assert_awaited_once()
         assert i.response.send_message.await_args.kwargs["ephemeral"] is True
         i.response.defer.assert_not_awaited()
@@ -364,6 +377,8 @@ def test_global_payload_only_dm_history():
     assert payload[0]["contexts"] == [0, 1, 2]
     assert payload[0]["integration_types"] == [0]
     assert payload[0].get("default_member_permissions") is None
+    user_opt = next(o for o in payload[0]["options"] if o["name"] == "user")
+    assert user_opt["type"] == 3 and user_opt["autocomplete"] is True
     empty = app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
     assert build_global_dm_history_payload(empty) == []
 
@@ -405,3 +420,157 @@ async def test_listener_mirrors_embed_only_bot_reply(monkeypatch):
     await _drain(obj)
     sent = owner.send.await_args_list[1].args[0]
     assert "EmbTitle" in sent and "EmbDesc" in sent and "fn: fv" in sent
+
+
+# ── /dm_history member search + resolution ────────────────────────────────
+
+def _member(uid, name, display=None, nick=None, global_name=None, bot=False):
+    m = MagicMock()
+    m.id, m.name = uid, name
+    m.display_name = display or nick or global_name or name
+    m.nick, m.global_name = nick, global_name
+    m.bot = bot
+    return m
+
+
+def _guild(*members):
+    g = MagicMock()
+    g.members = list(members)
+    return g
+
+
+def _ac_cog(*guilds):
+    cog = MagicMock()
+    cog.bot.guilds = list(guilds)
+    return cog
+
+
+async def _ac(cog, uid, text):
+    from bot.commands import PromotionCommands
+    fn = PromotionCommands.dm_history_user_autocomplete
+    return await fn(cog, _interaction(uid), text)
+
+
+async def test_autocomplete_by_display_name_and_username(monkeypatch):
+    monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
+    cog = _ac_cog(_guild(_member(1, "alice99", global_name="Alice W"), _member(2, "bob")))
+    res = await _ac(cog, OWNER, "alice w")  # case-insensitive display name
+    assert [(c.name, c.value) for c in res] == [("Alice W (@alice99)", "1")]
+    res = await _ac(cog, OWNER, "BOB")  # username
+    assert [(c.name, c.value) for c in res] == [("bob (@bob)", "2")]
+    assert isinstance(res[0].value, str)
+
+
+async def test_autocomplete_prefix_before_contains(monkeypatch):
+    monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
+    cog = _ac_cog(_guild(_member(1, "xxtom"), _member(2, "tomato"), _member(3, "atom")))
+    res = await _ac(cog, OWNER, "tom")
+    assert [c.value for c in res][0] == "2"
+    assert {c.value for c in res} == {"1", "2", "3"}
+
+
+async def test_autocomplete_max_25_and_name_truncated(monkeypatch):
+    monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
+    ms = [_member(i, f"user{i}") for i in range(1, 60)]
+    ms.append(_member(999, "userlong", display="u" * 150))
+    res = await _ac(_ac_cog(_guild(*ms)), OWNER, "user")
+    assert len(res) == 25
+    res = await _ac(_ac_cog(_guild(_member(999, "userlong", display="u" * 150))), OWNER, "u")
+    assert len(res[0].name) <= 100
+
+
+async def test_autocomplete_non_owner_empty_and_empty_input(monkeypatch):
+    monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
+    cog = _ac_cog(_guild(_member(1, "alice")))
+    assert await _ac(cog, MEMBER, "alice") == []
+    assert await _ac(cog, OWNER, "") == []
+
+
+async def test_autocomplete_dedupes_across_guilds(monkeypatch):
+    monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
+    a = _member(1, "alice")
+    res = await _ac(_ac_cog(_guild(a), _guild(_member(1, "alice"), _member(2, "alina"))), OWNER, "ali")
+    assert sorted(c.value for c in res) == ["1", "2"]
+
+
+def _bot(*members, user=None, fetch=None):
+    bot = MagicMock()
+    bot.guilds = [_guild(*members)]
+    bot.get_user = MagicMock(return_value=user)
+    bot.fetch_user = AsyncMock(return_value=fetch, side_effect=None if fetch else discord.NotFound(MagicMock(), "x"))
+    return bot
+
+
+async def test_resolve_by_id_username_display():
+    from bot.dm_mirror import resolve_member
+    a = _member(1, "alice", global_name="Alice W")
+    b = _member(2, "bob")
+    bot = _bot(a, b)
+    assert await resolve_member(bot, "1") is a
+    assert await resolve_member(bot, "@Alice") is a
+    assert await resolve_member(bot, "bob") is b
+    assert await resolve_member(bot, "alice w") is a
+
+
+async def test_resolve_id_falls_back_to_get_user_then_fetch():
+    from bot.dm_mirror import resolve_member
+    u = MagicMock()
+    assert await resolve_member(_bot(user=u), "55") is u
+    f = MagicMock()
+    bot = _bot(fetch=f)
+    assert await resolve_member(bot, "55") is f
+    assert await resolve_member(_bot(), "55") is None  # fetch fails
+
+
+async def test_resolve_ambiguous_display_name_not_guessed():
+    from bot.dm_mirror import resolve_member
+    bot = _bot(_member(1, "a1", global_name="Same"), _member(2, "a2", global_name="Same"))
+    assert await resolve_member(bot, "Same") is None
+    assert await resolve_member(bot, "@a2") is not None
+    assert await resolve_member(bot, "") is None
+
+
+async def test_dm_history_not_found_replies_ephemeral(monkeypatch):
+    monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
+    i = _interaction(OWNER)
+    cog = MagicMock()
+    cog.bot = _bot()
+    await _cmd()(cog, i, "nobody")
+    sent = i.followup.send.await_args
+    assert "找不到" in sent.args[0] and "@用户名" in sent.args[0]
+    assert sent.kwargs["ephemeral"] is True
+
+
+async def test_dm_history_resolves_typed_username(monkeypatch):
+    monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
+    i = _interaction(OWNER)
+    u, dm = _user_with([_hist_msg(1, "hi")])
+    u.id, u.name = 5, "carol"
+    cog = MagicMock()
+    cog.bot = _bot(u)
+    await _cmd()(cog, i, "@carol")
+    u.create_dm.assert_awaited_once()
+    assert "hi" in i.followup.send.await_args.args[0]
+
+
+def test_search_members_excludes_bots():
+    guilds = [_guild(_member(1, "helper_bot", bot=True), _member(2, "helper"))]
+    assert [v for _, v in dm_mirror.search_members(guilds, "helper")] == ["2"]
+
+
+def test_search_members_numeric_id_prefix_ranking():
+    guilds = [_guild(_member(123456, "zed"), _member(9, "x123y"), _member(12399, "123abc"),
+                     _member(777, "other"))]
+    res = [v for _, v in dm_mirror.search_members(guilds, "123")]
+    # name prefix first, then id prefix, then substring
+    assert res == ["12399", "123456", "9"]
+
+
+async def test_resolve_mention_formats():
+    from bot.dm_mirror import resolve_member
+    a = _member(123456, "alice")
+    bot = _bot(a)
+    assert await resolve_member(bot, "<@123456>") is a
+    assert await resolve_member(bot, " <@!123456> ") is a
+    u = MagicMock()
+    assert await resolve_member(_bot(user=u), "<@999>") is u
