@@ -148,6 +148,69 @@ class TestQuestionGateIdioms:
     def test_warranted_real_question_kept(self):
         assert self._warranted("请问SPY有没有周线信号") is True
 
+    # 2026-12-01~15 log scan: real questions the gate missed.
+    MISSED_QUESTIONS = [
+        "今天收盘要是还在632 之上算守住咩 还是等一周的时间看呀",
+        "树哥求问orcl这样的股 下降趋势走成这样 两个周线买信号值得入场嘛",
+        "树哥你是不减仓对嘛",
+        "树哥qqq的leverage down还依然是675嘛",
+        "树哥树哥 之前你视频里说 大概率不会创新低 但是底部还是需要确认。昨天和今天这样的走法 是在确认底部嘛",
+        "但是小时k的话 也只能说明小趋势 现在大趋势（波段）就能确认是上行的 对吧",
+        "根据周末的视频 生死线还是676，如果这次突破了下降趋势线 也只是能代表止跌了 依然是突破676才叫反转 是吧树哥",
+        "树哥现在是40%仓位是吧",
+        "明天会不会 不加息🚀",
+        "好滴树哥。守住的话 一般等待收盘就算是确认 还是等待三根k线呀",
+        "我现在40%仓位，止损和加仓经常是同一个点，有点不明白",
+    ]
+
+    def test_missed_questions_match(self):
+        for text in self.MISSED_QUESTIONS:
+            assert self._matches(text), text
+
+    def test_missed_questions_warranted(self):
+        for text in self.MISSED_QUESTIONS:
+            assert self._warranted(text) is True, text
+
+    def test_marker_variants_match(self):
+        for text in [
+            "求問一下", "會不會跌", "你说得对吧 树哥", "对吧😀", "是吧老师",
+            "对嘛？", "对嘛😀 ", "算守住咩，还是等", "守住咩", "守住咩？",
+            "是守住还是跌破", "算突破还是假突破", "算守住咩还是等一周呀", "是买还是卖", "看不懂", "有些搞不懂", "没看懂这个",
+        ]:
+            assert self._matches(text), text
+
+    def test_short_ne_questions_match(self):
+        for text in ["QQQ呢", "那支撑位呢", "如果跌破632呢", "我呢", "QQQ呢？", "我呢😀",
+                     "如果不跌破呢", "要是跌破632呢", "万一没守住呢"]:
+            assert self._matches(text), text
+
+    def test_ne_statements_do_not_match(self):
+        for text in [
+            "我正在看盘呢", "还在等呢", "不想看呢",
+            "然后呢，在犹太爬山，没有信号", "今天涨得好呢", "问题是还是没信号",
+        ]:
+            assert not self._matches(text), text
+
+    def test_false_trigger_guards(self):
+        for text in [
+            "这ANT最近也太强了吧",
+            "牛逼啊，这刚刚确认了两个Oracle周买，今天就大涨11%😆",
+            "哦找到了，是hide, 谢谢啦",
+            "4根k线了现在",
+            "好呀",
+            "还有和ai没什么关系🤣",
+            "朋友们 有没有种要发财的感觉 LOL 明年真有周线的话",
+            "就是嘛", "本来就是这样嘛", "当然嘛",
+            "我正在看盘呢", "不想看呢",
+            "生死线还是676", "应该还是可以买呀", "仓位还是在50%",
+            "谁607 买到了哈哈哈",
+            "未来一年不会就这样不断地震荡探底吧",
+            "羊咩咩", "咩咩叫", "但是生死线还是676", "就算跌了还是拿着",
+            "不是吧",
+        ]:
+            assert not self._matches(text), text
+            assert self._warranted(text) is False, text
+
 
 class TestNoReplyPatterns:
     # 2026-10-15: explicit "don't answer" must suppress reply even on

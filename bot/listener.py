@@ -238,7 +238,29 @@ class MessageListener(commands.Cog):
         r"问一下|問一下|问下|問下|问个|問個|咨询|諮詢|"
         r"求分析|求看|帮看|幫看|帮分析|幫分析|帮我看|幫我看|"
         r"对吗|對嗎|对不对|對不對|是吗|是嗎|懂吗|懂嗎|"
-        r"吗|嗎)",
+        r"吗|嗎|"
+        # 2026-12 missed-question log scan (every marker has a real log example)
+        r"求问|求問|"
+        r"会不会|會不會|"
+        r"(?:有点|有些|有點)?(?:不明白|看不懂|搞不懂|没看懂|沒看懂)|"
+        # tag questions: 对吧 / 是吧 (not 不是吧 surprise), optionally + 树哥/老师/啊
+        r"(?:对吧|對吧|(?<!不)是吧)(?=树哥|樹哥|老师|老師|啊|\W|$)|"
+        # sentence-final 嘛 (idioms like 就是嘛/本来…嘛 are stripped beforehand)
+        r"嘛\W*$|"
+        # Cantonese 咩 (also directly followed by a Han char: 算守住咩还是…);
+        # 咩咩 (sheep) excluded
+        r"(?<!咩)咩(?!咩)|"
+        # choice question: 是/算 … 还是 …  (还是=仍然 statements have no leading 是/算;
+        # 但是/就是/只是/就算 etc. are not choice frames)
+        r"(?<![但就于於只可或硬还還题題])[是算][^，。,.！!？?；;\n]{1,30}?(?:还是|還是)|"
+        # short elliptical question ending in 呢 ("QQQ呢", "我呢"). Two routes:
+        #  (a) conditional clause (如果/要是/假如/万一 …呢) always counts, even with 不/没;
+        #  (b) otherwise the last clause must be short and free of progressive/negation/
+        #      degree-complement words (正在看盘呢 / 还在等呢 / 不想看呢 / 涨得好呢)
+        r"(?:^|[\s，。,.！!；;、])"
+        r"(?:(?:如果|要是|假如|假設|假设|万一|萬一)[^\s，。,.！!；;、?？]{1,12}呢\W*$|"
+        r"(?![^\s，。,.！!；;、]*(?:在|正|还|還|不|没|沒|着|著|得))"
+        r"[^\s，。,.！!；;、?？]{1,10}呢\W*$))",
         re.IGNORECASE,
     )
 
@@ -260,6 +282,11 @@ class MessageListener(commands.Cog):
         r"(有没有|有沒有)(种|種|一种|一種|一股)?[^，。！!？?、\n]{0,16}(感觉|感覺)"
     )
 
+    # Agreement/statement uses of sentence-final 嘛 ("就是嘛", "本来就是这样嘛").
+    _MA_STATEMENT_RE = re.compile(
+        r"(?:本来|本來|当然|當然|就是|本来就是)[^，。,.！!？?；;\n]{0,10}嘛|就是嘛"
+    )
+
     @staticmethod
     def _question_gate_text(text: str) -> str:
         """Return *text* with non-question idioms removed for gating.
@@ -271,6 +298,7 @@ class MessageListener(commands.Cog):
         always stays a question.
         """
         cleaned = MessageListener._NEGATION_IDIOM_RE.sub("", text)
+        cleaned = MessageListener._MA_STATEMENT_RE.sub("", cleaned)
         if "?" not in text and "？" not in text:
             cleaned = MessageListener._RHETORICAL_FEELING_RE.sub("", cleaned)
         return cleaned
