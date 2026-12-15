@@ -6,13 +6,19 @@ wires it (``MessageListener.on_message``) and ``/dm_history`` renders with it.
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 import time
 import unicodedata
 from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import Iterable
+from typing import Callable, Iterable, Sequence
 from zoneinfo import ZoneInfo
+
+from bot.utils import atomic_json_write, data_path
+
+logger = logging.getLogger(__name__)
 
 TORONTO = ZoneInfo("America/Toronto")
 
@@ -226,10 +232,25 @@ def _search_names(member) -> list[str]:
     return [n.casefold() for n in names if isinstance(n, str) and n]
 
 
-def member_choice_label(member) -> str:
-    """'显示名 (@username)', truncated to Discord's 100-char Choice name limit."""
+PAID_MARK = "🌲会员"
+QUERIED_MARK = "🕘查过"
+ID_LIST_MAX = 50  # persisted list size (both lists)
+DM_RECENT_FILE = data_path("data/dm_recent.json")  # members who DMed the bot
+DM_QUERIED_FILE = data_path("data/dm_history_queried.json")  # members the owner looked up
+
+
+def member_choice_label(member, paid: bool = False, queried: bool = False) -> str:
+    """'显示名 (@username) 🕘查过 🌲会员' within Discord's 100-char Choice limit.
+
+    Markers are only added when applicable. When too long, the name part is
+    truncated first so the markers survive intact.
+    """
+    suffix = "".join(f" {m}" for m, on in ((QUERIED_MARK, queried), (PAID_MARK, paid)) if on)
     label = f"{_display(member)} (@{getattr(member, 'name', '')})"
-    return label if len(label) <= CHOICE_NAME_MAX else label[: CHOICE_NAME_MAX - 1] + "…"
+    room = CHOICE_NAME_MAX - len(suffix)
+    if len(label) > room:
+        label = label[: room - 1] + "…"
+    return label + suffix
 
 
 def _unique_members(guilds: Iterable) -> list:
@@ -243,33 +264,130 @@ def _unique_members(guilds: Iterable) -> list:
     return out
 
 
-def search_members(guilds: Iterable, current: str, limit: int = AUTOCOMPLETE_MAX) -> list[tuple[str, str]]:
-    """Cache-only fuzzy search -> [(label, user_id_str)].
+# ── persisted id lists (ids + timestamps only, no message content) ──
 
-    Case-insensitive; name-prefix matches rank first, then (for all-digit input)
-    user-id prefix matches, then substring matches. Bot accounts are excluded.
-    Empty input returns [] (no arbitrary slice of the member list is exposed).
-    """
-    q = (current or "").strip().lstrip("@").casefold()
-    if not q:
+
+def _load_ids(path: str) -> list[int]:
+    """Ids most recent first. Missing/corrupt file or bad entries degrade to []/skipped."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        out: list[int] = []
+        for e in raw:
+            try:
+                uid = int(e["id"])
+            except Exception:
+                continue
+            if uid not in out:
+                out.append(uid)
+        return out[:ID_LIST_MAX]
+    except Exception:
         return []
+
+
+def _record_id(path: str, user_id: int, now: float | None) -> None:
+    """Move user_id to the front (cap 50), persisting atomically. Never raises."""
+    try:
+        try:
+            with open(path, encoding="utf-8") as f:
+                entries = [e for e in json.load(f) if isinstance(e, dict) and "id" in e]
+        except Exception:
+            entries = []
+        entries = [e for e in entries if str(e["id"]) != str(user_id)]
+        entries.insert(0, {"id": int(user_id), "ts": time.time() if now is None else now})
+        atomic_json_write(path, entries[:ID_LIST_MAX])
+    except Exception as e:  # persistence is best-effort
+        logger.warning("id list write failed (%s): %s", path, e)
+
+
+def load_recent_dm() -> list[int]:
+    """Members who recently DMed the bot, most recent first. Never raises."""
+    return _load_ids(DM_RECENT_FILE)
+
+
+def record_recent_dm(user_id: int, now: float | None = None) -> None:
+    _record_id(DM_RECENT_FILE, user_id, now)
+
+
+def load_queried() -> list[int]:
+    """Members the owner has looked up with /dm_history, most recent first. Never raises."""
+    return _load_ids(DM_QUERIED_FILE)
+
+
+def record_queried(user_id: int, now: float | None = None) -> None:
+    _record_id(DM_QUERIED_FILE, user_id, now)
+
+
+def search_members(
+    guilds: Iterable,
+    current: str,
+    limit: int = AUTOCOMPLETE_MAX,
+    is_paid: Callable[[object], bool] | None = None,
+    recent_ids: Sequence[int] = (),
+    queried_ids: Sequence[int] = (),
+) -> list[tuple[str, str]]:
+    """Cache-only search -> [(label, user_id_str)].
+
+    Three groups: previously queried (0) > paid (1) > strangers (2); a queried paid
+    member is group 0. With input (any length >= 1): group first, then match tier
+    (name prefix, all-digit id prefix, substring); within a tier the queried group
+    orders by most recent query, the others by display name then id.
+
+    Empty input: queried (most recent first) -> recent DMers not queried (most
+    recent first) -> paid members alphabetically, de-duplicated up to the limit.
+    Bot accounts and ids missing from the cache are skipped.
+    """
+    paid_fn = is_paid or (lambda _m: False)
+    cap = min(limit, AUTOCOMPLETE_MAX)
+    q = (current or "").strip().lstrip("@").casefold()
+    members = [m for m in _unique_members(guilds) if getattr(m, "bot", False) is not True]
+    qpos: dict[int, int] = {}
+    for i, uid in enumerate(queried_ids):
+        qpos.setdefault(uid, i)
+
+    def label(m, paid=None):
+        p = bool(paid_fn(m)) if paid is None else paid
+        return (member_choice_label(m, p, m.id in qpos), str(m.id))
+
+    if not q:
+        by_id = {m.id: m for m in members}
+        out: list[tuple[str, str]] = []
+        used: set[int] = set()
+        for uid in [*queried_ids, *recent_ids]:
+            if len(out) >= cap:
+                break
+            m = by_id.get(uid)
+            if m is None or uid in used:
+                continue
+            used.add(uid)
+            out.append(label(m))
+        paid = sorted(
+            (m for m in members if m.id not in used and paid_fn(m)),
+            key=lambda m: (_display(m).casefold(), m.id),
+        )
+        for m in paid[: max(0, cap - len(out))]:
+            out.append(label(m, True))
+        return out
     ranked = []
     numeric = q.isdigit()
-    for m in _unique_members(guilds):
-        if getattr(m, "bot", False) is True:
-            continue
+    for m in members:
         names = _search_names(m)
         if any(n.startswith(q) for n in names):
             rank = 0
         elif numeric and str(m.id).startswith(q):
             rank = 1
-        elif any(q in n for n in names):
+        elif any(q in n for n in names) or (numeric and q in str(m.id)):
             rank = 2
         else:
             continue
-        ranked.append((rank, _display(m).casefold(), m))
-    ranked.sort(key=lambda t: (t[0], t[1], t[2].id))
-    return [(member_choice_label(m), str(m.id)) for _, _, m in ranked[: min(limit, AUTOCOMPLETE_MAX)]]
+        paid = bool(paid_fn(m))
+        if m.id in qpos:
+            key = (0, rank, qpos[m.id], "", m.id)
+        else:
+            key = (1 if paid else 2, rank, 0, _display(m).casefold(), m.id)
+        ranked.append((key, m, paid))
+    ranked.sort(key=lambda t: t[0])
+    return [label(m, paid) for _, m, paid in ranked[:cap]]
 
 
 async def resolve_member(bot, text: str):

@@ -62,7 +62,7 @@ from bot.config import (
     SOURCE_CITATIONS_MAX,
     get_locale,
 )
-from bot.dm_mirror import DMMirrorState, format_mirror
+from bot.dm_mirror import DMMirrorState, format_mirror, record_recent_dm
 from bot.confidence import is_fallback_answer, is_signal_query, route_answer
 from bot.feature_flags import is_feature_enabled_for_channel
 from bot.promo_config import (
@@ -626,6 +626,8 @@ class MessageListener(commands.Cog):
             )
             if direction is None:
                 return
+            if direction == "member":
+                record_recent_dm(message.author.id)
             who = recipient if direction == "bot" and recipient else message.author
             text = format_mirror(
                 direction=direction,
