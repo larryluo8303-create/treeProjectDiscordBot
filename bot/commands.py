@@ -59,6 +59,8 @@ from bot.config import (
     VIP_ROLE_IDS,
 )
 from bot import dm_mirror
+from bot.timed_roles import is_paid_member
+from bot.trial_config import PAID_ROLE_IDS
 from bot.health import uptime_seconds
 from bot.promo_config import (
     get_signal_product_embed,
@@ -83,6 +85,17 @@ _REPEAT_LABELS = {"none": "不重复", "hourly": "每小时", "daily": "每天",
 _REPEAT_APP_CHOICES = [
     app_commands.Choice(name=_REPEAT_LABELS[k], value=k) for k in REPEAT_CHOICES
 ]
+
+
+def _is_paid_member(member) -> bool:
+    """Cheap paid check for autocomplete: cached member.roles only (same rule as TrialCog)."""
+    roles = getattr(member, "roles", None) or []
+    if {str(getattr(r, "id", "")) for r in roles} & PAID_ROLE_IDS:
+        return True
+    try:
+        return bool(is_paid_member(member))
+    except Exception:
+        return False
 
 
 def _is_owner(interaction: discord.Interaction) -> bool:
@@ -933,7 +946,13 @@ class PromotionCommands(commands.Cog):
         if not _is_owner(interaction):
             return []
         try:
-            found = dm_mirror.search_members(self.bot.guilds, current)
+            found = dm_mirror.search_members(
+                self.bot.guilds,
+                current,
+                is_paid=_is_paid_member,
+                recent_ids=dm_mirror.load_recent_dm(),
+                queried_ids=dm_mirror.load_queried(),
+            )
         except Exception as e:
             logger.warning("dm_history autocomplete failed: %s", e)
             return []
@@ -979,6 +998,8 @@ class PromotionCommands(commands.Cog):
             logger.warning("dm_history fetch failed: %s", e)
             await interaction.followup.send(no_record, ephemeral=True)
             return
+        # Resolved + queried successfully (even if empty): remember for autocomplete.
+        dm_mirror.record_queried(user.id)
         if not msgs:
             await interaction.followup.send(no_record, ephemeral=True)
             return

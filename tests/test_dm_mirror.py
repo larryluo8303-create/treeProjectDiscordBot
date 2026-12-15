@@ -11,6 +11,13 @@ from bot import dm_mirror
 from bot.dm_mirror import DMMirrorState, format_mirror, is_noise
 
 OWNER = 111
+
+
+@pytest.fixture(autouse=True)
+def _isolated_id_lists(tmp_path, monkeypatch):
+    """Never touch real data/ files from these tests."""
+    monkeypatch.setattr(dm_mirror, "DM_RECENT_FILE", str(tmp_path / "dm_recent.json"))
+    monkeypatch.setattr(dm_mirror, "DM_QUERIED_FILE", str(tmp_path / "dm_history_queried.json"))
 BOT = 222
 MEMBER = 333
 CH = 900
@@ -574,3 +581,176 @@ async def test_resolve_mention_formats():
     assert await resolve_member(bot, " <@!123456> ") is a
     u = MagicMock()
     assert await resolve_member(_bot(user=u), "<@999>") is u
+
+
+# ── three-tier autocomplete ordering ───────────────────────────────────────
+
+
+def _vals(res):
+    return [v for _, v in res]
+
+
+def test_search_tiers_queried_then_paid_then_stranger():
+    ms = [_member(1, "amy_stranger"), _member(2, "amy_paid"), _member(3, "amy_queried"),
+          _member(4, "amy_both")]
+    paid = lambda m: m.id in (2, 4)  # noqa: E731
+    res = dm_mirror.search_members([_guild(*ms)], "amy", is_paid=paid, queried_ids=[4, 3])
+    assert _vals(res) == ["4", "3", "2", "1"]  # queried (recency) > paid > stranger
+
+
+def test_search_match_quality_within_group_and_group_beats_quality():
+    ms = [_member(1, "zzamy"), _member(2, "amyb"), _member(3, "amya"), _member(4, "xamy")]
+    # all strangers: prefix (alphabetical) before substring (alphabetical)
+    res = dm_mirror.search_members([_guild(*ms)], "amy")
+    assert _vals(res) == ["3", "2", "4", "1"]
+    # a queried substring match still outranks stranger prefix matches
+    res = dm_mirror.search_members([_guild(*ms)], "amy", queried_ids=[4])
+    assert _vals(res)[0] == "4"
+
+
+def test_search_queried_group_same_tier_by_recency_not_alpha():
+    ms = [_member(1, "amy_a"), _member(2, "amy_b"), _member(3, "amy_c")]
+    res = dm_mirror.search_members([_guild(*ms)], "amy", queried_ids=[3, 1, 2])
+    assert _vals(res) == ["3", "1", "2"]
+
+
+def test_search_queried_group_prefix_before_substring():
+    ms = [_member(1, "xamy"), _member(2, "amy")]
+    res = dm_mirror.search_members([_guild(*ms)], "amy", queried_ids=[1, 2])
+    assert _vals(res) == ["2", "1"]
+
+
+def test_search_single_letter_returns_candidates():
+    res = dm_mirror.search_members([_guild(_member(1, "alice"), _member(2, "bob"))], "a")
+    assert _vals(res) == ["1"]
+
+
+def test_labels_marks():
+    m = _member(1, "al", global_name="Al")
+    assert dm_mirror.member_choice_label(m) == "Al (@al)"
+    assert dm_mirror.member_choice_label(m, paid=True) == "Al (@al) 🌲会员"
+    assert dm_mirror.member_choice_label(m, queried=True) == "Al (@al) 🕘查过"
+    assert dm_mirror.member_choice_label(m, paid=True, queried=True) == "Al (@al) 🕘查过 🌲会员"
+
+
+def test_label_truncation_keeps_markers():
+    m = _member(1, "n" * 80, global_name="D" * 80)
+    label = dm_mirror.member_choice_label(m, paid=True, queried=True)
+    assert len(label) <= 100
+    assert label.endswith(" 🕘查过 🌲会员") and "…" in label
+    assert len(dm_mirror.member_choice_label(m)) <= 100
+
+
+def test_search_labels_per_tier():
+    ms = [_member(1, "amy1"), _member(2, "amy2"), _member(3, "amy3")]
+    res = dm_mirror.search_members([_guild(*ms)], "amy", is_paid=lambda m: m.id in (2, 3), queried_ids=[3])
+    assert [n for n, _ in res] == ["amy3 (@amy3) 🕘查过 🌲会员", "amy2 (@amy2) 🌲会员", "amy1 (@amy1)"]
+
+
+# ── persisted lists ────────────────────────────────────────────────────────
+
+
+def test_queried_persist_refresh_and_cap():
+    dm_mirror.record_queried(1, now=1)
+    dm_mirror.record_queried(2, now=2)
+    dm_mirror.record_queried(1, now=3)  # refresh -> front, no dup
+    assert dm_mirror.load_queried() == [1, 2]
+    for i in range(100, 160):
+        dm_mirror.record_queried(i)
+    got = dm_mirror.load_queried()
+    assert len(got) == 50 and got[0] == 159 and 1 not in got
+
+
+def test_recent_dm_persist_refresh_and_cap():
+    dm_mirror.record_recent_dm(1, now=1)
+    dm_mirror.record_recent_dm(2, now=2)
+    dm_mirror.record_recent_dm(1, now=3)
+    assert dm_mirror.load_recent_dm() == [1, 2]
+    for i in range(100, 160):
+        dm_mirror.record_recent_dm(i)
+    assert len(dm_mirror.load_recent_dm()) == 50
+
+
+def test_lists_independent_and_store_only_id_and_ts(tmp_path):
+    import json
+    dm_mirror.record_queried(5, now=9)
+    assert dm_mirror.load_recent_dm() == []
+    raw = json.load(open(dm_mirror.DM_QUERIED_FILE))
+    assert raw == [{"id": 5, "ts": 9}]
+
+
+def test_lists_missing_or_corrupt_degrade(monkeypatch, tmp_path):
+    assert dm_mirror.load_queried() == [] and dm_mirror.load_recent_dm() == []
+    for path, load, rec in ((dm_mirror.DM_QUERIED_FILE, dm_mirror.load_queried, dm_mirror.record_queried),
+                            (dm_mirror.DM_RECENT_FILE, dm_mirror.load_recent_dm, dm_mirror.record_recent_dm)):
+        open(path, "w").write("{not json")
+        assert load() == []
+        rec(7)  # overwrites the corrupt file, no raise
+        assert load() == [7]
+        open(path, "w").write('[{"id": "x"}, {"nope": 1}, {"id": 3}]')
+        assert load() == [3]
+    monkeypatch.setattr(dm_mirror, "atomic_json_write", MagicMock(side_effect=OSError("disk")))
+    dm_mirror.record_queried(1)  # must not raise
+
+
+# ── empty input ────────────────────────────────────────────────────────────
+
+
+def test_empty_input_order_queried_recent_paid_dedup():
+    ms = [_member(1, "q1"), _member(2, "r2"), _member(3, "p3"), _member(4, "s4"),
+          _member(5, "paidq"), _member(6, "p1")]
+    paid = lambda m: m.id in (3, 5, 6)  # noqa: E731
+    res = dm_mirror.search_members([_guild(*ms)], "", is_paid=paid,
+                                   recent_ids=[2, 1, 99, 5], queried_ids=[5, 1])
+    # queried (5,1) -> recent not queried (2; 99 not cached) -> paid alpha (p1, p3)
+    assert _vals(res) == ["5", "1", "2", "6", "3"]
+    assert res[0][0].endswith("🕘查过 🌲会员")
+
+
+def test_empty_input_fills_to_25_and_skips_bots():
+    ms = [_member(i, f"m{i:03d}") for i in range(1, 41)] + [_member(900, "bot", bot=True)]
+    res = dm_mirror.search_members([_guild(*ms)], "  ", is_paid=lambda m: True,
+                                   recent_ids=[900], queried_ids=[900, 40])
+    assert len(res) == 25 and len(set(_vals(res))) == 25
+    assert _vals(res)[0] == "40" and "900" not in _vals(res)
+
+
+def test_empty_input_no_data_returns_empty():
+    assert dm_mirror.search_members([_guild(_member(1, "a"))], "") == []
+
+
+# ── command wiring ─────────────────────────────────────────────────────────
+
+
+async def test_dm_history_records_queried_on_success_only(monkeypatch):
+    monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
+    cog = MagicMock()
+    # not found -> not recorded
+    cog.bot = _bot()
+    await _cmd()(cog, _interaction(OWNER), "nobody")
+    assert dm_mirror.load_queried() == []
+    # fetch error -> not recorded
+    bad, _ = _user_with(exc=RuntimeError("boom"))
+    bad.id, bad.name = 8, "bad"
+    cog.bot = _bot(bad)
+    await _cmd()(cog, _interaction(OWNER), "@bad")
+    assert dm_mirror.load_queried() == []
+    # success -> recorded; second lookup of another, then refresh
+    for uid, name in ((5, "carol"), (6, "dave"), (5, "carol")):
+        u, _ = _user_with([_hist_msg(1, "hi")])
+        u.id, u.name = uid, name
+        cog.bot = _bot(u)
+        await _cmd()(cog, _interaction(OWNER), f"@{name}")
+    assert dm_mirror.load_queried() == [5, 6]
+
+
+async def test_autocomplete_passes_queried_and_blocks_non_owner(monkeypatch):
+    from bot.commands import PromotionCommands
+    monkeypatch.setattr("bot.commands.OWNER_USER_ID", OWNER)
+    dm_mirror.record_queried(2)
+    cog = MagicMock()
+    cog.bot.guilds = [_guild(_member(1, "amy1"), _member(2, "amy2"))]
+    ac = PromotionCommands.dm_history_user_autocomplete
+    got = await ac(cog, _interaction(OWNER), "a")
+    assert [c.value for c in got] == ["2", "1"] and "🕘查过" in got[0].name
+    assert await ac(cog, _interaction(999), "a") == []

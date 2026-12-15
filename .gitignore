@@ -17,3 +17,5 @@ data/watchlist.json
 data/gap_lessons.json
 data/review_digest_state.json
 data/renewal_optout.json
+data/dm_recent.json
+data/dm_history_queried.json
