@@ -340,10 +340,32 @@ async def test_dm_history_fails_closed_when_owner_unset(monkeypatch):
         u.create_dm.assert_not_awaited()
 
 
-def test_dm_history_hidden_from_members():
+def test_dm_history_available_in_dms_and_not_permission_gated():
     from bot.commands import PromotionCommands
-    perms = PromotionCommands.dm_history_cmd.default_permissions
-    assert perms is not None and perms.administrator
+    cmd = PromotionCommands.dm_history_cmd
+    ctx = cmd.allowed_contexts
+    assert ctx.guild and ctx.dm_channel and ctx.private_channel
+    assert cmd.default_permissions is None
+
+
+def test_global_payload_only_dm_history():
+    from discord import app_commands
+    from bot.commands import PromotionCommands, build_global_dm_history_payload
+    real = PromotionCommands.dm_history_cmd
+    real_tree = app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
+    cmd = app_commands.Command(
+        name="dm_history", description="d", callback=real.callback,
+    )
+    cmd.allowed_contexts = real.allowed_contexts
+    cmd.allowed_installs = real.allowed_installs
+    real_tree.add_command(cmd)
+    payload = build_global_dm_history_payload(real_tree)
+    assert len(payload) == 1 and payload[0]["name"] == "dm_history"
+    assert payload[0]["contexts"] == [0, 1, 2]
+    assert payload[0]["integration_types"] == [0]
+    assert payload[0].get("default_member_permissions") is None
+    empty = app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
+    assert build_global_dm_history_payload(empty) == []
 
 
 async def test_listener_mirror_fails_closed_when_owner_unset(monkeypatch):

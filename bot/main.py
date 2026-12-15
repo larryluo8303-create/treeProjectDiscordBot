@@ -163,10 +163,17 @@ async def main() -> None:
         # Sync slash commands with Discord.
         # Guild-only sync: immediate effect, and avoids every command showing
         # twice in the client (guild copy + global copy). Do NOT add a global
-        # sync() here.
+        # tree.sync() here.
+        # The single global exception is /dm_history, so it appears in the bot
+        # DM window. The bulk upsert replaces the whole global set, which is
+        # intentionally just this one command (global set was empty in prod).
         try:
             for guild in bot.guilds:
                 bot.tree.copy_global_to(guild=guild)
+                # Exclude the guild copy of /dm_history: the global copy
+                # already covers guild use, and keeping both would show it
+                # twice in the slash picker. (Returns None if absent.)
+                bot.tree.remove_command("dm_history", guild=guild)
                 guild_synced = await bot.tree.sync(guild=guild)
                 logger.info(
                     "Synced %d slash command(s) to guild %s (%s)",
@@ -174,6 +181,18 @@ async def main() -> None:
                 )
         except Exception as exc:
             logger.warning("Failed to sync slash commands: %s", exc)
+        try:
+            from bot.commands import build_global_dm_history_payload
+            payload = build_global_dm_history_payload(bot.tree)
+            if payload:
+                global_synced = await bot.http.bulk_upsert_global_commands(
+                    bot.application_id, payload=payload
+                )
+                logger.info("Synced %d global slash command(s)", len(global_synced))
+            else:
+                logger.warning("dm_history not found in tree; skipped global sync")
+        except Exception as exc:
+            logger.warning("Failed to sync global /dm_history: %s", exc)
 
     # Persistent review buttons work across restarts (keyed by review item id)
     from bot.review_actions import ReviewButton, configure as configure_review_actions

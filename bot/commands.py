@@ -928,7 +928,8 @@ class PromotionCommands(commands.Cog):
     # ── /dm_history (owner only) ───────────────────────────────────────────
 
     @app_commands.command(name="dm_history", description="（群主）查看与某成员的私信记录")
-    @app_commands.default_permissions(administrator=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.allowed_installs(guilds=True, users=False)
     @app_commands.describe(user="要查看的成员", limit="条数（1-100，默认 30）")
     async def dm_history_cmd(
         self,
@@ -1920,3 +1921,14 @@ class BotCommands(commands.Cog):
             color=discord.Color.red(),
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+def build_global_dm_history_payload(tree) -> list[dict]:
+    """Global-sync payload containing ONLY /dm_history (so it shows in the bot DM).
+
+    Returns [] if the command is not registered on the tree.
+    """
+    cmd = tree.get_command("dm_history")
+    if cmd is None:
+        return []
+    return [cmd.to_dict(tree)]
