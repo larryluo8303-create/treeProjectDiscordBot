@@ -6,6 +6,7 @@ wires it (``MessageListener.on_message``) and ``/dm_history`` renders with it.
 
 from __future__ import annotations
 
+import re
 import time
 import unicodedata
 from collections import OrderedDict
@@ -202,3 +203,112 @@ def render_history_line(
 
 def summarize_range(first: datetime, last: datetime, count: int) -> str:
     return f"共 {count} 条消息，{format_ts(first)} ~ {format_ts(last)}"
+
+
+# ── /dm_history member lookup (autocomplete + manual input) ──────────────
+
+_MENTION_RE = re.compile(r"<@!?(\d+)>")
+AUTOCOMPLETE_MAX = 25  # Discord limit
+CHOICE_NAME_MAX = 100  # Discord limit for Choice.name
+
+
+def _display(member) -> str:
+    return str(getattr(member, "display_name", None) or getattr(member, "name", "") or member.id)
+
+
+def _search_names(member) -> list[str]:
+    names = [
+        getattr(member, "display_name", None),
+        getattr(member, "nick", None),
+        getattr(member, "global_name", None),
+        getattr(member, "name", None),
+    ]
+    return [n.casefold() for n in names if isinstance(n, str) and n]
+
+
+def member_choice_label(member) -> str:
+    """'显示名 (@username)', truncated to Discord's 100-char Choice name limit."""
+    label = f"{_display(member)} (@{getattr(member, 'name', '')})"
+    return label if len(label) <= CHOICE_NAME_MAX else label[: CHOICE_NAME_MAX - 1] + "…"
+
+
+def _unique_members(guilds: Iterable) -> list:
+    seen: set[int] = set()
+    out = []
+    for g in guilds:
+        for m in getattr(g, "members", None) or ():
+            if m.id not in seen:
+                seen.add(m.id)
+                out.append(m)
+    return out
+
+
+def search_members(guilds: Iterable, current: str, limit: int = AUTOCOMPLETE_MAX) -> list[tuple[str, str]]:
+    """Cache-only fuzzy search -> [(label, user_id_str)].
+
+    Case-insensitive; name-prefix matches rank first, then (for all-digit input)
+    user-id prefix matches, then substring matches. Bot accounts are excluded.
+    Empty input returns [] (no arbitrary slice of the member list is exposed).
+    """
+    q = (current or "").strip().lstrip("@").casefold()
+    if not q:
+        return []
+    ranked = []
+    numeric = q.isdigit()
+    for m in _unique_members(guilds):
+        if getattr(m, "bot", False) is True:
+            continue
+        names = _search_names(m)
+        if any(n.startswith(q) for n in names):
+            rank = 0
+        elif numeric and str(m.id).startswith(q):
+            rank = 1
+        elif any(q in n for n in names):
+            rank = 2
+        else:
+            continue
+        ranked.append((rank, _display(m).casefold(), m))
+    ranked.sort(key=lambda t: (t[0], t[1], t[2].id))
+    return [(member_choice_label(m), str(m.id)) for _, _, m in ranked[: min(limit, AUTOCOMPLETE_MAX)]]
+
+
+async def resolve_member(bot, text: str):
+    """Resolve /dm_history's ``user`` string to a user object, or None.
+
+    Order: numeric id (cache, bot.get_user, fetch_user) -> exact @username ->
+    unique exact display name. Ambiguous display names resolve to None.
+    """
+    raw = (text or "").strip()
+    mention = _MENTION_RE.fullmatch(raw)
+    if mention:
+        raw = mention.group(1)
+    if not raw:
+        return None
+    guilds = list(getattr(bot, "guilds", None) or ())
+    members = _unique_members(guilds)
+    if raw.isdigit():
+        uid = int(raw)
+        for m in members:
+            if m.id == uid:
+                return m
+        user = bot.get_user(uid)
+        if user is not None:
+            return user
+        try:
+            return await bot.fetch_user(uid)
+        except Exception:
+            return None
+    q = raw.lstrip("@").strip().casefold()
+    if not q:
+        return None
+    by_username = [m for m in members if str(getattr(m, "name", "")).casefold() == q]
+    if len(by_username) == 1:
+        return by_username[0]
+    if by_username:
+        return None
+    by_display = [
+        m for m in members
+        if q in {n.casefold() for n in (getattr(m, "display_name", None), getattr(m, "nick", None),
+                                         getattr(m, "global_name", None)) if isinstance(n, str)}
+    ]
+    return by_display[0] if len(by_display) == 1 else None
