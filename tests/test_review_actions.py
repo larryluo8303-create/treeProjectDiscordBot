@@ -746,3 +746,176 @@ class TestListenerOwnerReplyHook:
         item = _add(queue)
         MessageListener._resolve_review_answered_by_owner(item.message_id)
         assert queue.get(item.id).status == "owner_answered"
+
+
+# ── Owner replies quoting the owner's own older message (Issue #27) ──────────
+
+OLD_OWNER_MSG_ID = 7777
+
+
+def _fetchable(channel, *, author_id=42, bot=False, raises=False):
+    async def fetch_message(mid):
+        if raises:
+            raise RuntimeError("deleted")
+        return SimpleNamespace(id=mid, author=SimpleNamespace(id=author_id, bot=bot))
+    channel.fetch_message = fetch_message
+    return channel
+
+
+@pytest.mark.asyncio
+class TestOwnerSelfReference:
+    async def _fallback(self, queue, monkeypatch, build, *, extra_pending=False, **fetch_kw):
+        monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
+        item = _add(queue)
+        item.created_at = 1_000_000.0
+        if extra_pending:
+            other = _add(queue)
+            other.created_at = item.created_at + 10
+        channel = _fetchable(_history_channel(build(item)), **fetch_kw)
+        monkeypatch.setattr(ra, "resolve_channel", AsyncMock(return_value=channel))
+        return await _real_owner_already_replied(MagicMock(), item)
+
+    @staticmethod
+    def _self_ref(i, offset=60, mentions=()):
+        return _owner_msg(reply_to=OLD_OWNER_MSG_ID, mentions=mentions, created_at=_ts(i, offset))
+
+    async def test_fallback_self_reference_counts(self, queue, monkeypatch):
+        assert await self._fallback(queue, monkeypatch, lambda i: [self._self_ref(i)]) is True
+
+    async def test_fallback_reference_to_other_member_does_not_count(self, queue, monkeypatch):
+        assert await self._fallback(queue, monkeypatch, lambda i: [self._self_ref(i)],
+                                    author_id=9) is False
+
+    async def test_fallback_reference_to_bot_does_not_count(self, queue, monkeypatch):
+        assert await self._fallback(queue, monkeypatch, lambda i: [self._self_ref(i)],
+                                    author_id=42, bot=True) is False
+
+    async def test_fallback_fetch_failure_does_not_count(self, queue, monkeypatch):
+        assert await self._fallback(queue, monkeypatch, lambda i: [self._self_ref(i)],
+                                    raises=True) is False
+
+    async def test_fallback_multiple_pending_does_not_guess(self, queue, monkeypatch):
+        assert await self._fallback(queue, monkeypatch, lambda i: [self._self_ref(i)],
+                                    extra_pending=True) is False
+
+    async def test_fallback_other_member_in_between_does_not_count(self, queue, monkeypatch):
+        build = lambda i: [_member_msg(9, _ts(i, 20)), self._self_ref(i)]  # noqa: E731
+        assert await self._fallback(queue, monkeypatch, build) is False
+
+    async def test_fallback_outside_window_does_not_count(self, queue, monkeypatch):
+        build = lambda i: [self._self_ref(i, offset=901)]  # noqa: E731
+        assert await self._fallback(queue, monkeypatch, build) is False
+
+    async def test_fallback_mention_of_other_does_not_count(self, queue, monkeypatch):
+        build = lambda i: [self._self_ref(i, mentions=(9,))]  # noqa: E731
+        assert await self._fallback(queue, monkeypatch, build) is False
+
+    async def test_fallback_boundary_900_counts(self, queue, monkeypatch):
+        build = lambda i: [self._self_ref(i, offset=900)]  # noqa: E731
+        assert await self._fallback(queue, monkeypatch, build) is True
+
+    async def test_fallback_mention_of_owner_counts(self, queue, monkeypatch):
+        build = lambda i: [self._self_ref(i, mentions=(42,))]  # noqa: E731
+        assert await self._fallback(queue, monkeypatch, build) is True
+
+    async def test_fallback_mention_of_asker_counts(self, queue, monkeypatch):
+        build = lambda i: [self._self_ref(i, mentions=(5,))]  # noqa: E731
+        assert await self._fallback(queue, monkeypatch, build) is True
+
+    async def test_fallback_mention_of_owner_and_other_does_not_count(self, queue, monkeypatch):
+        build = lambda i: [self._self_ref(i, mentions=(42, 9))]  # noqa: E731
+        assert await self._fallback(queue, monkeypatch, build) is False
+
+    async def test_other_pending_outside_window_still_closes(self, queue, monkeypatch):
+        monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
+        item = _add(queue)
+        item.created_at = 1_000_000.0
+        old = _add(queue)
+        old.created_at = item.created_at - 2 * ra.OWNER_PLAIN_REPLY_WINDOW_SECONDS
+        channel = _fetchable(_history_channel([self._self_ref(item)]))
+        monkeypatch.setattr(ra, "resolve_channel", AsyncMock(return_value=channel))
+        assert await _real_owner_already_replied(MagicMock(), item) is True
+
+    async def test_no_fetch_when_not_sole_pending(self, queue, monkeypatch):
+        monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
+        item = _add(queue)
+        item.created_at = 1_000_000.0
+        other = _add(queue)
+        other.created_at = item.created_at + 10
+        channel = SimpleNamespace(fetch_message=AsyncMock())
+        owner_msg = self._self_ref(item)
+        assert await ra.owner_self_reference_answers(channel, item, owner_msg, []) is False
+        channel.fetch_message.assert_not_called()
+
+    async def test_plain_path_allows_owner_mention(self, queue, monkeypatch):
+        monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
+        item = _add(queue)
+        item.created_at = 1_000_000.0
+        msg = _owner_msg(mentions=(42,), created_at=_ts(item, 60))
+        assert ra.plain_owner_message_answers(item, msg, []) is True
+
+
+@pytest.mark.asyncio
+class TestListenerSelfReferenceClose:
+    @pytest.fixture
+    def setup(self, queue, monkeypatch):
+        from bot import review_queue as rq
+        from bot.listener import MessageListener
+        monkeypatch.setattr(ra, "OWNER_USER_ID", 42)
+        monkeypatch.setattr(rq, "review_queue", queue)
+        item = _add(queue)
+        item.created_at = 1_000_000.0
+        listener = MessageListener.__new__(MessageListener)
+
+        def make(earlier=(), offset=60, mentions=(), ref_id=OLD_OWNER_MSG_ID, **fetch_kw):
+            msg = _owner_msg(reply_to=ref_id, mentions=mentions, created_at=_ts(item, offset))
+            msg.channel = _fetchable(SimpleNamespace(id=item.channel_id), **fetch_kw)
+            msg.channel.history = _history_channel(list(earlier)).history
+            return msg
+        return listener, item, make
+
+    async def test_closes_on_own_old_message_reference(self, setup, queue):
+        listener, item, make = setup
+        await listener._maybe_close_review_for_plain_reply(make())
+        assert queue.get(item.id).status == "owner_answered"
+
+    async def test_other_member_reference_keeps_pending(self, setup, queue):
+        listener, item, make = setup
+        await listener._maybe_close_review_for_plain_reply(make(author_id=9))
+        assert queue.get(item.id).status == "pending"
+
+    async def test_fetch_failure_keeps_pending(self, setup, queue):
+        listener, item, make = setup
+        await listener._maybe_close_review_for_plain_reply(make(raises=True))
+        assert queue.get(item.id).status == "pending"
+
+    async def test_multiple_pending_closes_none(self, setup, queue):
+        listener, item, make = setup
+        other = _add(queue)
+        other.created_at = item.created_at + 10
+        await listener._maybe_close_review_for_plain_reply(make())
+        assert queue.get(item.id).status == "pending"
+        assert queue.get(other.id).status == "pending"
+
+    async def test_other_member_between_keeps_pending(self, setup, queue):
+        listener, item, make = setup
+        await listener._maybe_close_review_for_plain_reply(
+            make([_member_msg(9, _ts(item, 20))]))
+        assert queue.get(item.id).status == "pending"
+
+    async def test_outside_window_keeps_pending(self, setup, queue):
+        listener, item, make = setup
+        await listener._maybe_close_review_for_plain_reply(make(offset=901))
+        assert queue.get(item.id).status == "pending"
+
+    async def test_mention_of_other_keeps_pending(self, setup, queue):
+        listener, item, make = setup
+        await listener._maybe_close_review_for_plain_reply(make(mentions=(9,)))
+        assert queue.get(item.id).status == "pending"
+
+    async def test_resolve_hook_reports_whether_closed(self, queue, monkeypatch):
+        from bot.listener import MessageListener
+        monkeypatch.setattr("bot.review_queue.review_queue", queue)
+        item = _add(queue)
+        assert MessageListener._resolve_review_answered_by_owner(item.message_id) is True
+        assert MessageListener._resolve_review_answered_by_owner(item.message_id) is False

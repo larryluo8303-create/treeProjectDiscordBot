@@ -704,8 +704,9 @@ class MessageListener(commands.Cog):
             and message.guild is not None
             and message.reference is not None
             and message.reference.message_id
+            and self._resolve_review_answered_by_owner(message.reference.message_id)
         ):
-            self._resolve_review_answered_by_owner(message.reference.message_id)
+            pass  # replied to the pending question itself: closed that item only
         elif (
             not message.author.bot
             and message.author.id == OWNER_USER_ID
@@ -784,14 +785,17 @@ class MessageListener(commands.Cog):
         await self._queue.put(message)
 
     @staticmethod
-    def _resolve_review_answered_by_owner(question_message_id: int) -> None:
+    def _resolve_review_answered_by_owner(question_message_id: int) -> bool:
+        """Close the pending review for this question; True if one was closed."""
         try:
             from bot.review_queue import review_queue
             item = review_queue.resolve_by_message_id(question_message_id, "owner_answered")
             if item is not None:
                 logger.info("Review item %s closed: owner replied in channel", item.id)
+                return True
         except Exception as exc:
             logger.debug("Could not resolve review for %s: %s", question_message_id, exc)
+        return False
 
     async def _maybe_close_review_for_plain_reply(self, message: discord.Message) -> None:
         """Close the sole pending review the owner's plain message answers.
@@ -817,7 +821,15 @@ class MessageListener(commands.Cog):
             ]
             if len(earlier) >= 100:  # history truncated: cannot vouch, leave to fallback
                 return
-            if not plain_owner_message_answers(item, message, earlier):
+            ref_id = getattr(getattr(message, "reference", None), "message_id", None)
+            if ref_id:
+                # Reply quoting some other message: only counts when it is the
+                # owner's own older message (fetched and verified).
+                from bot.review_actions import owner_self_reference_answers
+                if not await owner_self_reference_answers(
+                        message.channel, item, message, earlier):
+                    return
+            elif not plain_owner_message_answers(item, message, earlier):
                 return
             review_queue.resolve_by_message_id(item.message_id, "owner_answered")
         except Exception as exc:
