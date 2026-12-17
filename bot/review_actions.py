@@ -258,11 +258,46 @@ def plain_owner_message_answers(item: ReviewItem, owner_msg, earlier_msgs) -> bo
     ref = getattr(owner_msg, "reference", None)
     if ref is not None and getattr(ref, "message_id", None) != item.message_id:
         return False
+    return _plain_window_ok(item, owner_msg, earlier_msgs)
+
+
+def _plain_window_ok(item: ReviewItem, owner_msg, earlier_msgs) -> bool:
+    """Window / mention / intermediate-member checks, ignoring any reference."""
     if owner_msg.created_at.timestamp() - item.created_at > OWNER_PLAIN_REPLY_WINDOW_SECONDS:
         return False
-    if any(getattr(u, "id", None) != item.author_id for u in owner_msg.mentions):
+    # Mentioning the asker or the owner themself is fine (a Discord self-reply can
+    # put the owner in mentions); mentioning anyone else is not an answer.
+    allowed = {item.author_id, OWNER_USER_ID}
+    if any(getattr(u, "id", None) not in allowed for u in owner_msg.mentions):
         return False
     return not any(is_other_member(m, item) for m in earlier_msgs)
+
+
+async def owner_self_reference_answers(channel, item: ReviewItem, owner_msg, earlier_msgs) -> bool:
+    """Does an owner reply that quotes the owner's *own older message* answer ``item``?
+
+    Only when the referenced message is fetched and confirmed to be authored by the
+    owner (``MessageReference.resolved`` is not trusted), the item is the sole pending
+    one in the channel within the window, and the usual window / mention /
+    no-other-member rules hold. A failed or deleted fetch means "no" (stay pending).
+    """
+    ref = getattr(owner_msg, "reference", None)
+    ref_id = getattr(ref, "message_id", None)
+    if not ref_id or ref_id == item.message_id:
+        return False
+    try:
+        # Cheap in-memory check first; only then spend an API call.
+        if review_queue.sole_pending_in_window(
+                item.channel_id, owner_msg.created_at.timestamp(),
+                OWNER_PLAIN_REPLY_WINDOW_SECONDS) is not item:
+            return False
+        ref_msg = await channel.fetch_message(ref_id)
+        if ref_msg.author.bot or ref_msg.author.id != OWNER_USER_ID:
+            return False
+    except Exception as exc:
+        logger.debug("Self-reference check for %s failed: %s", item.id, exc)
+        return False
+    return _plain_window_ok(item, owner_msg, earlier_msgs)
 
 
 async def owner_already_replied(bot, item: ReviewItem) -> bool:
@@ -288,6 +323,8 @@ async def owner_already_replied(bot, item: ReviewItem) -> bool:
             if any(getattr(u, "id", None) == item.author_id for u in msg.mentions):
                 return True
             if plain_owner_message_answers(item, msg, earlier):
+                return True
+            if await owner_self_reference_answers(channel, item, msg, earlier):
                 return True
             earlier.append(msg)
     except Exception as exc:
